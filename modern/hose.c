@@ -2,10 +2,12 @@
 #include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <limits.h>
 #include <linux/fs.h>
 #include <linux/major.h>
 #include <linux/nbd.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -16,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -346,7 +349,7 @@ static int attach_background(struct extent *extent, int fd, unsigned long timeou
     return -1;
 }
 
-static int status(const char *path)
+static int status(const char *path, int embedded)
 {
     if (!path) {
         char name[64];
@@ -354,7 +357,7 @@ static int status(const char *path)
 
         if (attach_timeout(&timeout) < 0)
             return report("hose read policy", -1);
-        puts("transport nbd\nformat rubberhose-1\ncipher aes-256-gcm");
+        printf("transport nbd\nformat rubberhose-%d\ncipher aes-256-gcm\n", embedded ? 2 : 1);
         if (read_line(RUBBERHOSE_SYSFS "/name", name, sizeof(name)) == 0)
             printf("name %s\n", name);
         printf("timeout_seconds %lu\n", timeout);
@@ -384,7 +387,7 @@ static int status(const char *path)
     return 0;
 }
 
-static int format(char *path, int luks)
+static int format(char *path, int luks, const char *owner_option)
 {
     int fd = nbd_open(path, O_RDONLY);
     if (fd < 0)
@@ -401,12 +404,161 @@ static int format(char *path, int luks)
                "--sector-size", "4096", "--", path, (char *)NULL);
         return report("cryptsetup", -1);
     }
+    if (owner_option) {
+        execlp("mkfs.ext4", "mkfs.ext4", "-b", "4096", "-E", owner_option,
+               "--", path, (char *)NULL);
+        return report("mkfs.ext4", -1);
+    }
     execlp("mkfs.ext4", "mkfs.ext4", "-b", "4096", "--", path, (char *)NULL);
     return report("mkfs.ext4", -1);
 }
 
+static int report_unlock(const char *operation)
+{
+    if (errno == EBADMSG || errno == ENOTUNIQ) {
+        fprintf(stderr, "%s: %s\n", operation, errno == EBADMSG
+                ? "passphrase or keymap rejected"
+                : "passphrase matches multiple aspects. Give a slot.");
+        return 1;
+    }
+    return report(operation, -1);
+}
+
+static int attach_available(struct extent *extent, unsigned long timeout)
+{
+    glob_t devices = { 0 };
+    int found = glob("/dev/nbd[0-9]*", 0, NULL, &devices);
+    int error = found == GLOB_NOSPACE ? ENOMEM : ENODEV;
+    for (size_t i = 0; found == 0 && i < devices.gl_pathc; ++i) {
+        const char *path = devices.gl_pathv[i];
+        const char *index = path + sizeof("/dev/nbd") - 1;
+        uint64_t number_unused, bytes;
+        if (number(index, &number_unused) < 0)
+            continue;
+        int fd = nbd_open(path, O_RDWR);
+        if (fd < 0) {
+            error = errno;
+            continue;
+        }
+        if (ioctl(fd, BLKGETSIZE64, &bytes) < 0)
+            error = errno;
+        else if (bytes)
+            error = EBUSY;
+        else if (attach_background(extent, fd, timeout) == 0) {
+            close(fd);
+            puts(path);
+            globfree(&devices);
+            return 0;
+        } else {
+            error = errno;
+        }
+        close(fd);
+    }
+    globfree(&devices);
+    errno = error;
+    return -1;
+}
+
+static int container_open(const char *path, const char *device, unsigned int slot)
+{
+    struct extent extent;
+    unsigned long timeout;
+    if (attach_timeout(&timeout) < 0)
+        return report("rubberhose read policy", -1);
+    if (extent_open_container(&extent, path, slot) < 0)
+        return report_unlock("rubberhose open");
+
+    int result;
+    if (!strcmp(device, "auto")) {
+        result = report("rubberhose attach to a free NBD device",
+                        attach_available(&extent, timeout));
+    } else {
+        int fd = nbd_open(device, O_RDWR);
+        result = report(device, fd);
+        if (fd >= 0) {
+            result = report("rubberhose attach", attach_background(&extent, fd, timeout));
+            close(fd);
+            if (!result)
+                puts(device);
+        }
+    }
+    extent_close(&extent);
+    return result;
+}
+
+static int close_device(const char *path, int wait_for_server)
+{
+    int fd = nbd_open(path, O_RDWR), server = -1;
+    if (fd < 0)
+        return report(path, -1);
+    if (wait_for_server) {
+        pid_t pid = nbd_pid(fd);
+        if (pid >= 0)
+            server = (int)syscall(SYS_pidfd_open, pid, 0);
+        if (server < 0) {
+            int result = report("rubberhose identify the NBD server", -1);
+            close(fd);
+            return result;
+        }
+    }
+
+    int result = report("hose flush", fsync(fd));
+    if (!result)
+        result = report("hose disconnect", ioctl(fd, NBD_DISCONNECT));
+    close(fd);
+    if (server >= 0) {
+        if (!result) {
+            /* A raw backing device stays claimed until the NBD server exits. */
+            struct pollfd process = { .fd = server, .events = POLLIN };
+            int ready;
+            do {
+                ready = poll(&process, 1, 10000);
+            } while (ready < 0 && errno == EINTR);
+            if (!ready)
+                errno = ETIMEDOUT;
+            else if (ready > 0 && !(process.revents & POLLIN))
+                errno = EIO;
+            if (ready <= 0 || !(process.revents & POLLIN))
+                result = report("rubberhose wait for the NBD server", -1);
+        }
+        close(server);
+    }
+    return result;
+}
+
 int main(int argc, char **argv)
 {
+    /* The rubberhose front end owns the public single-container interface. */
+    if (argc == 2 && !strcmp(argv[1], "--container-status"))
+        return status(NULL, 1);
+    if (argc == 3 && !strcmp(argv[1], "--container-close"))
+        return close_device(argv[2], 1);
+    if (argc >= 4 && !strcmp(argv[1], "--container-init")) {
+        size_t count = (size_t)(argc - 4);
+        uint64_t size, aspects[EXTENT_SLOTS];
+        if (count > EXTENT_SLOTS || number(argv[3], &size) < 0)
+            goto usage;
+        for (size_t slot = 0; slot < count; ++slot)
+            if (number(argv[slot + 4], &aspects[slot]) < 0)
+                goto usage;
+        return report("rubberhose create", extent_init_container(argv[2], size, aspects, count));
+    }
+    if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--container-open")) {
+        uint64_t slot = EXTENT_FIND_SLOT;
+        if (argc == 5 && (number(argv[4], &slot) < 0 || slot >= EXTENT_SLOTS))
+            goto usage;
+        return container_open(argv[2], argv[3], (unsigned int)slot);
+    }
+    if (argc == 5 && !strcmp(argv[1], "--container-format")) {
+        uint64_t uid, gid;
+        if (number(argv[3], &uid) < 0 || number(argv[4], &gid) < 0 ||
+            uid >= UINT32_MAX || gid >= UINT32_MAX)
+            goto usage;
+        char option[64];
+        snprintf(option, sizeof(option), "root_owner=%lu:%lu,root_perms=0700",
+                 (unsigned long)uid, (unsigned long)gid);
+        return format(argv[2], 0, option);
+    }
     if (argc >= 6 && !strcmp(argv[1], "init")) {
         size_t count = (size_t)(argc - 5);
         uint64_t size, aspects[EXTENT_SLOTS];
@@ -437,17 +589,8 @@ int main(int argc, char **argv)
         const char *device = args[operands - 1];
         if (attach_timeout(&timeout) < 0)
             return report("hose read policy", -1);
-        if (extent_open(&extent, args[0], args[1], slot) < 0) {
-            if (errno == EBADMSG) {
-                fputs("hose open aspect: passphrase or keymap rejected\n", stderr);
-                return 1;
-            }
-            if (errno == ENOTUNIQ) {
-                fputs("hose open aspect: passphrase matches multiple aspects. Give a slot.\n", stderr);
-                return 1;
-            }
-            return report("hose open aspect", -1);
-        }
+        if (extent_open(&extent, args[0], args[1], slot) < 0)
+            return report_unlock("hose open aspect");
         int fd = nbd_open(device, O_RDWR);
         int result = report(device, fd);
         if (fd >= 0) {
@@ -458,23 +601,15 @@ int main(int argc, char **argv)
         extent_close(&extent);
         return result;
     }
-    if (argc == 3 && !strcmp(argv[1], "close")) {
-        int fd = nbd_open(argv[2], O_RDWR);
-        if (fd < 0)
-            return report(argv[2], fd);
-        int status = report("hose flush", fsync(fd));
-        if (!status)
-            status = report("hose disconnect", ioctl(fd, NBD_DISCONNECT));
-        close(fd);
-        return status;
-    }
+    if (argc == 3 && !strcmp(argv[1], "close"))
+        return close_device(argv[2], 0);
     if ((argc == 2 || argc == 3) && !strcmp(argv[1], "status"))
-        return status(argv[2]);
+        return status(argv[2], 0);
     if ((argc == 3 || argc == 4) && !strcmp(argv[1], "format")) {
         if (argc == 3 || !strcmp(argv[3], "ext4"))
-            return format(argv[2], 0);
+            return format(argv[2], 0, NULL);
         if (!strcmp(argv[3], "luks2"))
-            return format(argv[2], 1);
+            return format(argv[2], 1, NULL);
     }
 
 usage: {
