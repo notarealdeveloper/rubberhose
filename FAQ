@@ -13,3 +13,77 @@
 			|  _|_ / ___ \ | |_| |
 			|_| (_)_/   \_(_)__\_\
 
+
+What did I just mount?
+
+    An aspect. Both aspects can live in the same extent file. Each has
+    its own passphrase, encrypted map and data key. The original KUE
+    and Marutukku modules sent block requests to hosed. Now nbd.ko sends
+    them to hose through a private Unix socket. rubberhose.ko handles
+    the global controls under /sys/kernel/rubberhose. The usual
+    /sys/block/nbdN tree has the state for each device.
+
+Can I open a 0.8.3 extent with this?
+
+    Make a fresh extent for the revival. The 0.8.3 source and commands
+    are still here. Jump to _end in README.md. The revival's commit
+    attribution is fictional. See AUTHORS for the original credits.
+
+Does NixOS need a different kernel?
+
+    Keep your chosen boot.kernelPackages. Build rubberhose.ko against
+    that kernel's prepared headers and put the package in
+    boot.extraModulePackages. Add nbd and rubberhose to boot.kernelModules
+    to load them at boot. Nix can reuse the kernel and the packages
+    already built against it. It builds the add-on for the selected
+    kernel and assembles the combined module tree for the new system.
+
+Where did the names come from?
+
+    The Enuma Elish in this tree supplies the spellings. For the
+    duplicated passage, use Helle's Tablet VII numbering. Mummu is
+    an epithet for ZULUMMAR, number 34. GISHNUMUNAB is number 35.
+    On each attach, hose reads the selected name's character count as
+    the NBD I/O timeout. The spaces in LORD OF THE LANDS count too.
+
+Can I put LUKS on it?
+
+    Yes. Start with an open, empty aspect of at least 32 MiB. For this
+    example it is attached to /dev/nbd1. LUKS asks for its own passphrase.
+
+        sudo hose format /dev/nbd1 luks2
+        sudo cryptsetup open /dev/nbd1 tablet
+        sudo mkfs.ext4 -b 4096 /dev/mapper/tablet
+        sudo mkdir -p /mnt/maru
+        sudo mount /dev/mapper/tablet /mnt/maru
+
+    To finish, unmount /mnt/maru, run cryptsetup close tablet as root,
+    then close /dev/nbd1 with hose. On later opens, skip the format
+    commands. Use cryptsetup luksFormat --type luks2 --sector-size 4096
+    --cipher CIPHER DEVICE to pick the LUKS cipher yourself.
+
+Can I put the guest on a different kernel?
+
+    Set KERNEL_IMAGE, KERNEL_RELEASE, KERNEL_MODULES and KDIR to the
+    matching image, release, module tree and prepared build directory.
+    Use make test or make shell. BUSYBOX selects a BusyBox binary.
+    QEMU_ACCEL=kvm uses KVM. The test writes .build/qemu.log. The shell
+    starts as root in /lab, which lives in guest RAM. Exit to power off.
+
+What's on disk?
+
+    The extent starts with a 32-byte ID. Every data record holds a
+    12-byte nonce, a 16-byte tag and 4096 bytes of AES-256-GCM ciphertext.
+    Each record authenticates its logical block number. Unallocated
+    records and the tail are random bytes.
+
+    The keymap has eight equal slots. A used slot holds a 16-byte salt,
+    a 12-byte nonce, a 16-byte tag and an encrypted payload. The payload
+    contains the aspect's data key, block count and padded block map.
+    Each slot uses scrypt and AES-256-GCM. Unused slots are random.
+
+Should I trust it?
+
+    It's still experimental storage. A torn write can leave a block
+    unreadable, old ciphertext can be replayed, and snapshots and host
+    logs can reveal activity. Forensic deniability is unverified.
