@@ -8,6 +8,13 @@ fail() {
     exit 1
 }
 
+mode=${1:-test}
+case $mode in
+    test|shell) ;;
+    *) fail "Usage: $0 [test|shell]" ;;
+esac
+[ "$#" -le 1 ] || fail "Usage: $0 [test|shell]"
+
 running_release=$(uname -r)
 release=${KERNEL_RELEASE:-$running_release}
 kernel=${KERNEL_IMAGE:-/boot/vmlinuz-$release}
@@ -20,6 +27,7 @@ if [ -z "${KERNEL_MODULES:-}" ] && [ -d "/run/booted-system/kernel-modules/lib/m
 fi
 
 hose=${HOSE:-.build/hose}
+rubberhose_module=${RUBBERHOSE_MODULE:-.build/module/rubberhose.ko}
 busybox=$(command -v "${BUSYBOX:-busybox}") || fail 'Set BUSYBOX to a BusyBox binary.'
 qemu=${QEMU:-qemu-system-x86_64}
 babylon=./babylon/source/enuma-elish/babylon-enuma-elish/tex/01-enuma-elish/01.tex
@@ -37,7 +45,7 @@ mkdir -p .build
 work=$(mktemp -d .build/vm.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 root=$work/root
-mkdir -p "$root"/{bin,dev,proc,sys,modules}
+mkdir -p "$root"/{bin,dev,proc,sys,modules,lab,mnt,run,tmp}
 
 # Keep the ELF interpreter and its libraries at their original paths. This
 # also works with a static BusyBox and with binaries linked into /nix/store.
@@ -46,7 +54,7 @@ install_binary() {
     cp -L "$binary" "$root/$destination"
     interpreter=$(readelf -lW "$binary" | sed -n 's/.*Requesting program interpreter: \(.*\)].*/\1/p')
     [ -n "$interpreter" ] || return 0
-    libraries=$(ldd "$binary")
+    libraries=$(env -u LD_LIBRARY_PATH ldd "$binary")
     [[ $libraries != *'not found'* ]] || fail "Missing runtime libraries for $binary."
     while IFS= read -r library; do
         install -D "$library" "$root$library"
@@ -55,11 +63,18 @@ install_binary() {
 
 install_binary "$busybox" bin/busybox
 install_binary "$hose" bin/hose
+if mkfs=$(command -v "${MKFS_EXT4:-mkfs.ext4}"); then
+    install_binary "$mkfs" bin/mkfs.ext4
+fi
 ln -s busybox "$root/bin/sh"
 install -m 0755 scripts/vm-init.sh "$root/init"
 cp "$tablet" "$root/tablet"
 cp ENUMAELISH "$root/ENUMAELISH"
 printf 'QEMU fixture: %s\n' "$tablet"
+
+if [ -n "${RUBBERHOSE_MODULE:-}" ] || [ -f "$rubberhose_module" ]; then
+    cp "$rubberhose_module" "$root/modules/rubberhose.ko"
+fi
 
 # modprobe resolves dependencies and built-ins on the host. Load the
 # resulting files in that order even with a minimal guest BusyBox.
@@ -67,6 +82,15 @@ mkdir -p "$work/kmod/lib/modules" "$work/kmod/usr"
 ln -s ../lib "$work/kmod/usr/lib"
 ln -s "$(realpath "$modules")" "$work/kmod/lib/modules/$release"
 modprobe --show-depends -a -d "$work/kmod" -S "$release" nbd ext4 > "$work/dependencies"
+if cryptsetup=$(command -v "${CRYPTSETUP:-cryptsetup}"); then
+    if modprobe --show-depends -a -d "$work/kmod" -S "$release" \
+            aes cbc xts algif_skcipher loop dm_crypt > "$work/crypt-dependencies"; then
+        cat "$work/crypt-dependencies" >> "$work/dependencies"
+        install_binary "$cryptsetup" bin/cryptsetup
+    else
+        printf 'QEMU: skipping cryptsetup because the guest lacks its kernel modules.\n' >&2
+    fi
+fi
 while read -r action path _; do
     [ "$action" = insmod ] || continue
     name=${path##*/}
@@ -88,11 +112,18 @@ touch "$root/modules/load"
     find . -print0 | LC_ALL=C sort -z | cpio --null --quiet --owner 0:0 -o -H newc
 ) | gzip -n > "$work/initramfs.gz"
 
+boot='console=ttyS0 quiet loglevel=3 oops=panic panic=-1'
+qemu_args=(-accel "${QEMU_ACCEL:-tcg}" -m 512 -display none -monitor none -nic none
+    -no-reboot -kernel "$kernel" -initrd "$work/initramfs.gz")
+if [ "$mode" = shell ]; then
+    "$qemu" "${qemu_args[@]}" -chardev stdio,id=console,signal=off -serial chardev:console \
+        -append "$boot rubberhose.shell"
+    exit
+fi
+
 status=0
-timeout "${QEMU_TIMEOUT:-180}" "$qemu" \
-    -accel "${QEMU_ACCEL:-tcg}" -m 512 -display none -serial stdio -monitor none \
-    -nic none -no-reboot -kernel "$kernel" -initrd "$work/initramfs.gz" \
-    -append 'console=ttyS0 quiet loglevel=3 oops=panic panic=-1' 2>&1 | tee "$work/qemu.log" || status=$?
+timeout "${QEMU_TIMEOUT:-180}" "$qemu" "${qemu_args[@]}" -serial stdio \
+    -append "$boot" 2>&1 | tee "$work/qemu.log" || status=$?
 if [ "$status" = 0 ] && ! grep -Fxq -e 'rubberhose: PASS' -e $'rubberhose: PASS\r' "$work/qemu.log"; then
     status=1
 fi

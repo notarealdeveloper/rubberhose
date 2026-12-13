@@ -5,11 +5,17 @@ The 0.8.3 import is the source for the design. Read `doc/ARCHITECTURE`,
 historic source, attribution, and `ENUMAELISH` available in the tree.
 
 Keep the kernel side on Linux's standard NBD module and serve it through
-an unnamed local socket. Keep keys and aspect maps in userspace. An
-extent holds a single shuffled allocation across independently keyed
+an unnamed local socket. Use `rubberhose.ko` for the global sysfs controls
+and the NBD block sysfs tree for device state. Keep keys and aspect maps
+in userspace. Give each accepted Marduk name a request timeout computed
+from its character count. The archive supplies the spellings and order.
+
+An extent holds a single shuffled allocation across independently keyed
 aspects. Allocate every aspect at creation so that writing to one never
 takes blocks from a closed aspect. Keep the on-disk layout documented.
 
-`make` builds the modern hose. `make babylon` fetches the pinned Enuma
-Elish edition into the ignored checkout. Run `make test` with that
-checkout to exercise the LaTeX fixture on two real guest block devices.
+`make` builds the modern hose and `make module` builds the control
+module. `make babylon` fetches the pinned Enuma Elish edition into the
+ignored checkout. Run `make test` with that checkout to exercise the
+LaTeX fixture on two real guest block devices. Use `make shell` for the
+disposable interactive guest.

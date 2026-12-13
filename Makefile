@@ -6,7 +6,7 @@ CFLAGS ?= -O2 -g
 BABYLON_URL ?= https://github.com/old-world-books/babylon.git
 BABYLON_REV ?= cc0ce3ab1b00e5c81b8551d0a2a5e600758a33d5
 
-.PHONY: all babylon clean test
+.PHONY: all babylon clean module shell test
 all: .build/hose
 
 .build/hose: modern/hose.c modern/extent.c modern/extent.h Makefile
@@ -25,8 +25,14 @@ babylon:
 	    mv -T --no-clobber "$$staging" babylon; \
 	    test -d babylon/.git
 
-test: .build/hose
-	scripts/test-vm.sh
+module:
+	scripts/module-build.sh
+
+test: .build/hose module
+	RUBBERHOSE_MODULE=.build/module/rubberhose.ko scripts/test-vm.sh
+
+shell: .build/hose module
+	RUBBERHOSE_MODULE=.build/module/rubberhose.ko scripts/test-vm.sh shell
 
 clean:
 	rm -rf .build
