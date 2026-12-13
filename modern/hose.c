@@ -2,9 +2,12 @@
 #include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/fs.h>
 #include <linux/major.h>
 #include <linux/nbd.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,12 +17,15 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "extent.h"
 
 /* The Linux NBD queue allows requests up to 65536 sectors. */
 #define MAX_REQUEST (32U * 1024 * 1024)
+#define RUBBERHOSE_SYSFS "/sys/kernel/rubberhose"
 
 struct service {
     struct extent *extent;
@@ -118,9 +124,9 @@ static void *run_service(void *arg)
     return NULL;
 }
 
-static int nbd_open(const char *path)
+static int nbd_open(const char *path, int flags)
 {
-    int fd = open(path, O_RDWR | O_CLOEXEC);
+    int fd = open(path, flags | O_CLOEXEC);
     struct stat st;
 
     if (fd < 0)
@@ -136,7 +142,7 @@ static int nbd_open(const char *path)
     return -1;
 }
 
-static int attach(struct extent *extent, int fd)
+static int attach(struct extent *extent, int fd, unsigned long timeout)
 {
     int pair[2];
     pthread_t thread;
@@ -155,7 +161,7 @@ static int attach(struct extent *extent, int fd)
         ioctl(fd, NBD_SET_SIZE_BLOCKS, (unsigned long)(extent->size / EXTENT_BLOCK_SIZE)) < 0 ||
         ioctl(fd, NBD_SET_FLAGS, (unsigned long)(NBD_FLAG_HAS_FLAGS |
               NBD_FLAG_SEND_FLUSH | NBD_FLAG_SEND_FUA)) < 0 ||
-        ioctl(fd, NBD_SET_TIMEOUT, 30UL) < 0) {
+        ioctl(fd, NBD_SET_TIMEOUT, timeout) < 0) {
         error = errno;
         goto clear_socket;
     }
@@ -203,6 +209,202 @@ static int report(const char *operation, int result)
     return result < 0;
 }
 
+static int read_line(const char *path, char *line, int length)
+{
+    FILE *file = fopen(path, "re");
+    if (!file)
+        return -1;
+
+    char *end = fgets(line, length, file) ? strchr(line, '\n') : NULL;
+    int error = ferror(file) ? errno : EINVAL;
+    fclose(file);
+    if (!end) {
+        errno = error;
+        return -1;
+    }
+    *end = '\0';
+    return 0;
+}
+
+static int attach_timeout(unsigned long *timeout)
+{
+    char line[32];
+    uint64_t seconds;
+
+    if (read_line(RUBBERHOSE_SYSFS "/timeout_seconds", line, sizeof(line)) < 0) {
+        if (errno != ENOENT)
+            return -1;
+        *timeout = 30;
+        return 0;
+    }
+    if (number(line, &seconds) < 0 || !seconds || seconds > UINT_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    *timeout = (unsigned long)seconds;
+    return 0;
+}
+
+static int nbd_attribute(int fd, const char *attribute, char *line, int length)
+{
+    struct stat st;
+    char path[128];
+
+    if (fstat(fd, &st) < 0)
+        return -1;
+    snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/%s",
+             major(st.st_rdev), minor(st.st_rdev), attribute);
+    return read_line(path, line, length);
+}
+
+static pid_t nbd_pid(int fd)
+{
+    char line[32];
+    uint64_t pid;
+
+    if (nbd_attribute(fd, "pid", line, sizeof(line)) < 0)
+        return -1;
+    if (number(line, &pid) < 0 || !pid || pid > INT_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    return (pid_t)pid;
+}
+
+static int is_hose(pid_t pid)
+{
+    struct stat ours, server;
+    char path[64];
+
+    if (pid < 1)
+        return 0;
+    snprintf(path, sizeof(path), "/proc/%d/exe", (int)pid);
+    return stat("/proc/self/exe", &ours) == 0 && stat(path, &server) == 0 &&
+           ours.st_dev == server.st_dev && ours.st_ino == server.st_ino;
+}
+
+/* Unlock at the terminal before forking. Return only when the disk is ready. */
+static int attach_background(struct extent *extent, int fd, unsigned long timeout)
+{
+    int errors[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, errors) < 0)
+        return -1;
+
+    pid_t child = fork();
+    if (child <= 0) {
+        int error = errno;
+        close(errors[0]);
+        if (child < 0) {
+            close(errors[1]);
+            errno = error;
+            return -1;
+        }
+
+        int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+        int result = -1;
+        if (null >= 0 && setsid() >= 0 && dup2(null, STDIN_FILENO) >= 0 &&
+            dup2(null, STDOUT_FILENO) >= 0 && dup2(null, STDERR_FILENO) >= 0) {
+            if (null > STDERR_FILENO)
+                close(null);
+            result = attach(extent, fd, timeout);
+        }
+        if (result < 0) {
+            error = errno;
+            (void)send(errors[1], &error, sizeof(error), MSG_NOSIGNAL);
+        }
+        extent_close(extent);
+        _exit(result < 0);
+    }
+
+    close(errors[1]);
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        uint64_t bytes;
+        pid_t state = waitpid(child, NULL, WNOHANG);
+        if (state < 0 && errno == EINTR)
+            continue;
+        if (state != 0) {
+            int error = errno;
+            if (state == child && read(errors[0], &error, sizeof(error)) != sizeof(error))
+                error = EIO;
+            close(errors[0]);
+            errno = error;
+            return -1;
+        }
+        if (nbd_pid(fd) == child && ioctl(fd, BLKGETSIZE64, &bytes) == 0 &&
+            bytes == extent->size) {
+            close(errors[0]);
+            return 0;
+        }
+        nanosleep(&(struct timespec){ .tv_nsec = 50000000L }, NULL);
+    }
+
+    kill(child, SIGTERM);
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR)
+        continue;
+    close(errors[0]);
+    errno = ETIMEDOUT;
+    return -1;
+}
+
+static int status(const char *path)
+{
+    if (!path) {
+        char name[64];
+        unsigned long timeout;
+
+        if (attach_timeout(&timeout) < 0)
+            return report("hose read policy", -1);
+        puts("transport nbd\nformat rubberhose-1\ncipher aes-256-gcm");
+        if (read_line(RUBBERHOSE_SYSFS "/name", name, sizeof(name)) == 0)
+            printf("name %s\n", name);
+        printf("timeout_seconds %lu\n", timeout);
+        return 0;
+    }
+
+    int fd = nbd_open(path, O_RDONLY);
+    if (fd < 0)
+        return report(path, -1);
+    uint64_t bytes;
+    unsigned int sector;
+    if (ioctl(fd, BLKGETSIZE64, &bytes) < 0 || ioctl(fd, BLKSSZGET, &sector) < 0) {
+        int result = report("hose status", -1);
+        close(fd);
+        return result;
+    }
+    pid_t pid = nbd_pid(fd);
+    printf("device %s\nstate %s\nsize_bytes %llu\nlogical_block_bytes %u\n",
+           path, bytes ? "attached" : "detached", (unsigned long long)bytes, sector);
+    if (pid > 0) {
+        char timeout[32];
+        printf("pid %d\nservice %s\n", (int)pid, is_hose(pid) ? "rubberhose" : "nbd");
+        if (nbd_attribute(fd, "queue/io_timeout", timeout, sizeof(timeout)) == 0)
+            printf("timeout_ms %s\n", timeout);
+    }
+    close(fd);
+    return 0;
+}
+
+static int format(char *path, int luks)
+{
+    int fd = nbd_open(path, O_RDONLY);
+    if (fd < 0)
+        return report(path, -1);
+    pid_t pid = nbd_pid(fd);
+    uint64_t bytes;
+    if (!is_hose(pid) || ioctl(fd, BLKGETSIZE64, &bytes) < 0 || !bytes) {
+        close(fd);
+        fprintf(stderr, "hose format: %s needs an active aspect opened by this hose\n", path);
+        return 1;
+    }
+    if (luks) {
+        execlp("cryptsetup", "cryptsetup", "luksFormat", "--type", "luks2",
+               "--sector-size", "4096", "--", path, (char *)NULL);
+        return report("cryptsetup", -1);
+    }
+    execlp("mkfs.ext4", "mkfs.ext4", "-b", "4096", "--", path, (char *)NULL);
+    return report("mkfs.ext4", -1);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 6 && !strcmp(argv[1], "init")) {
@@ -216,30 +418,36 @@ int main(int argc, char **argv)
                 goto usage;
         return report("hose init", extent_init(argv[2], argv[3], size, aspects, count));
     }
-    if (argc == 6 && !strcmp(argv[1], "open")) {
+    if (argc >= 2 && !strcmp(argv[1], "open")) {
+        int background = argc == 7 && !strcmp(argv[2], "--background");
+        char **args = argv + 2 + background;
         uint64_t slot;
+        unsigned long timeout;
         struct extent extent;
 
-        if (number(argv[4], &slot) < 0 || slot >= EXTENT_SLOTS)
+        if (argc != 6 + background || number(args[2], &slot) < 0 || slot >= EXTENT_SLOTS)
             goto usage;
-        if (extent_open(&extent, argv[2], argv[3], (unsigned)slot) < 0) {
+        if (attach_timeout(&timeout) < 0)
+            return report("hose read policy", -1);
+        if (extent_open(&extent, args[0], args[1], (unsigned)slot) < 0) {
             if (errno == EBADMSG) {
                 fputs("hose open aspect: passphrase or keymap rejected\n", stderr);
                 return 1;
             }
             return report("hose open aspect", -1);
         }
-        int fd = nbd_open(argv[5]);
-        int status = report(argv[5], fd);
+        int fd = nbd_open(args[3], O_RDWR);
+        int result = report(args[3], fd);
         if (fd >= 0) {
-            status = report("hose attach", attach(&extent, fd));
+            result = report("hose attach", background ? attach_background(&extent, fd, timeout)
+                                                      : attach(&extent, fd, timeout));
             close(fd);
         }
         extent_close(&extent);
-        return status;
+        return result;
     }
     if (argc == 3 && !strcmp(argv[1], "close")) {
-        int fd = nbd_open(argv[2]);
+        int fd = nbd_open(argv[2], O_RDWR);
         if (fd < 0)
             return report(argv[2], fd);
         int status = report("hose flush", fsync(fd));
@@ -248,11 +456,23 @@ int main(int argc, char **argv)
         close(fd);
         return status;
     }
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "status"))
+        return status(argv[2]);
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "format")) {
+        if (argc == 3 || !strcmp(argv[3], "ext4"))
+            return format(argv[2], 0);
+        if (!strcmp(argv[3], "luks2"))
+            return format(argv[2], 1);
+    }
 
-usage:
+usage: {
+    int help = argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "help"));
     fputs("usage\n"
           "  hose init EXTENT KEYMAP EXTENT_MIB ASPECT_MIB [ASPECT_MIB ...]\n"
-          "  hose open EXTENT KEYMAP SLOT /dev/nbdN\n"
-          "  hose close /dev/nbdN\n", stderr);
-    return 2;
+          "  hose open [--background] EXTENT KEYMAP SLOT /dev/nbdN\n"
+          "  hose close /dev/nbdN\n"
+          "  hose status [/dev/nbdN]\n"
+          "  hose format /dev/nbdN [ext4|luks2]\n", help ? stdout : stderr);
+    return help ? 0 : 2;
+}
 }
