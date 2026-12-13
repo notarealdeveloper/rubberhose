@@ -46,12 +46,43 @@ Set `PREFIX` to install elsewhere, or `DESTDIR` to stage. `make clean` clears
 `.build`. `make babylon` fetches the tablets. `make test` runs the QEMU
 tests. `make shell` drops you at a guest prompt with `hose` ready.
 
-One 64 MiB extent, two aspects of 12 and 32 MiB. Choose a free NBD device.
-Format a new aspect once. The ext4 formatter uses e2fsprogs.
+### Two passphrases and a separate keymap with `hose`
+
+Load the Linux `nbd` module and choose a free device for `dev`.
+Run one line at a time. At `hose init`, choose and confirm two different
+passphrases. Both aspects share the same extent and keymap. The passphrase
+alone selects which text you get back.
 
 ```sh
+cd "$(mktemp -d)"
+dev=/dev/nbd0
 hose init maru.extent maru.keymap 64 12 32
-sudo hose open --background maru.extent maru.keymap /dev/nbd0
+
+sudo hose open --background maru.extent maru.keymap "$dev"  # first passphrase
+printf 'Tablet I\n' | sudo dd of="$dev" bs=4096 conv=sync,notrunc status=none
+sudo hose close "$dev"
+
+sudo hose open --background maru.extent maru.keymap "$dev"  # second passphrase
+printf 'Tablet II\n' | sudo dd of="$dev" bs=4096 conv=sync,notrunc status=none
+sudo hose close "$dev"
+
+sudo hose open --background maru.extent maru.keymap "$dev"  # first passphrase
+sudo head -n 1 "$dev"  # prints Tablet I
+sudo hose close "$dev"
+
+sudo hose open --background maru.extent maru.keymap "$dev"  # second passphrase
+sudo head -n 1 "$dev"  # prints Tablet II
+sudo hose close "$dev"
+```
+
+### Mount an aspect
+
+For file storage, start with a fresh extent. Format each new aspect once.
+The ext4 formatter uses e2fsprogs.
+
+```sh
+hose init files.extent files.keymap 64 12 32
+sudo hose open --background files.extent files.keymap /dev/nbd0
 sudo hose format /dev/nbd0
 sudo mkdir -p /mnt/maru
 sudo mount /dev/nbd0 /mnt/maru

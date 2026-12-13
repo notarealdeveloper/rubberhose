@@ -485,6 +485,34 @@ usage: {
           "  hose close /dev/nbdN\n"
           "  hose status [/dev/nbdN]\n"
           "  hose format /dev/nbdN [ext4|luks2]\n", help ? stdout : stderr);
+    if (help) {
+        fputs("\n"
+              "Two passphrases, two streams\n"
+              "Load the Linux nbd module and choose a free device for dev.\n"
+              "Run one line at a time. At hose init, choose and confirm two different\n"
+              "passphrases. Both aspects share the same extent and keymap. The passphrase\n"
+              "alone selects which text you get back.\n"
+              "\n"
+              "  cd \"$(mktemp -d)\"\n"
+              "  dev=/dev/nbd0\n"
+              "  hose init maru.extent maru.keymap 64 12 32\n"
+              "\n"
+              "  sudo hose open --background maru.extent maru.keymap \"$dev\"  # first passphrase\n"
+              "  printf 'Tablet I\\n' | sudo dd of=\"$dev\" bs=4096 conv=sync,notrunc status=none\n"
+              "  sudo hose close \"$dev\"\n"
+              "\n"
+              "  sudo hose open --background maru.extent maru.keymap \"$dev\"  # second passphrase\n"
+              "  printf 'Tablet II\\n' | sudo dd of=\"$dev\" bs=4096 conv=sync,notrunc status=none\n"
+              "  sudo hose close \"$dev\"\n"
+              "\n"
+              "  sudo hose open --background maru.extent maru.keymap \"$dev\"  # first passphrase\n"
+              "  sudo head -n 1 \"$dev\"  # prints Tablet I\n"
+              "  sudo hose close \"$dev\"\n"
+              "\n"
+              "  sudo hose open --background maru.extent maru.keymap \"$dev\"  # second passphrase\n"
+              "  sudo head -n 1 \"$dev\"  # prints Tablet II\n"
+              "  sudo hose close \"$dev\"\n", stdout);
+    }
     return help ? 0 : 2;
 }
 }
