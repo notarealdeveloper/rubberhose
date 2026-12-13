@@ -4,7 +4,7 @@ CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2 -g
 
-.PHONY: all clean
+.PHONY: all clean test
 all: .build/hose
 
 .build/hose: modern/hose.c modern/extent.c modern/extent.h Makefile
@@ -13,6 +13,9 @@ all: .build/hose
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic -pthread \
 	    $$($(PKG_CONFIG) --cflags libcrypto) $(LDFLAGS) -o $@ \
 	    modern/hose.c modern/extent.c $$($(PKG_CONFIG) --libs libcrypto) $(LDLIBS)
+
+test: .build/hose
+	scripts/test-vm.sh
 
 clean:
 	rm -rf .build

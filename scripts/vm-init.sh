@@ -1,0 +1,117 @@
+#!/bin/sh
+set -eu
+
+bb=/bin/busybox
+$bb mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+
+finish() {
+    status=$?
+    if [ "$status" != 0 ]; then
+        echo "rubberhose: FAIL ($status)"
+        $bb dmesg | $bb tail -50
+    fi
+    $bb poweroff -f
+}
+trap finish EXIT
+
+fail() {
+    printf 'rubberhose: %s\n' "$*" >&2
+    exit 1
+}
+
+$bb mount -t proc proc /proc
+$bb mount -t sysfs sysfs /sys
+while IFS= read -r module; do
+    $bb insmod "$module"
+done </modules/load
+
+hose=/bin/hose
+first=/dev/nbd0
+second=/dev/nbd1
+extent_mib=48
+first_mib=12
+second_mib=20
+$bb mkdir /a /b
+printf 'Tablet I\n' >/pass0
+printf 'Tablet II\n' >/pass1
+printf 'Wrong tablet\n' >/wrong
+
+open_aspect() {
+    slot=$1
+    device=$2
+    bytes=$(( $3 * 1024 * 1024 ))
+    "$hose" open /extent /keymap "$slot" "$device" <"/pass$slot" &
+    server=$!
+    attempts=0
+    until [ "$($bb blockdev --getsize64 "$device" 2>/dev/null || true)" = "$bytes" ]; do
+        kill -0 "$server" 2>/dev/null || fail "aspect $slot failed to open"
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 100 ] || fail "timed out waiting for $device"
+        $bb sleep 0.1
+    done
+}
+
+close_aspect() {
+    "$hose" close "$1"
+    wait "$2"
+}
+
+echo "rubberhose: Linux $($bb uname -r)"
+"$hose" init /extent /keymap "$extent_mib" "$first_mib" "$second_mib" </pass0 2>/dev/null && fail 'init accepted a missing passphrase'
+if [ -e /extent ] || [ -e /keymap ]; then
+    fail 'failed init left an extent or a keymap'
+fi
+$bb cat /pass0 /pass1 | "$hose" init /extent /keymap "$extent_mib" "$first_mib" "$second_mib"
+
+"$hose" open /extent /keymap 0 "$first" </wrong && fail 'wrong passphrase opened an aspect'
+
+echo 'rubberhose: writing two independent filesystems'
+open_aspect 0 "$first" "$first_mib"
+server0=$server
+open_aspect 1 "$second" "$second_mib"
+server1=$server
+$bb mkfs.ext2 -b 4096 "$first"
+$bb mkfs.ext2 -b 4096 "$second"
+$bb mount -t ext4 "$first" /a
+$bb mount -t ext4 "$second" /b
+$bb cp /tablet /a/tablet.tex
+$bb cp /ENUMAELISH /b/ENUMAELISH
+$bb umount /b
+close_aspect "$second" "$server1"
+printf 'Where the waters mingled\n' >/a/second-write
+$bb umount /a
+close_aspect "$first" "$server0"
+
+echo 'rubberhose: reopening both aspects and comparing the tablets'
+open_aspect 0 "$first" "$first_mib"
+server0=$server
+open_aspect 1 "$second" "$second_mib"
+server1=$server
+$bb mount -t ext4 -o ro "$first" /a
+$bb mount -t ext4 -o ro "$second" /b
+$bb cmp /tablet /a/tablet.tex
+printf 'Where the waters mingled\n' | $bb cmp - /a/second-write
+$bb cmp /ENUMAELISH /b/ENUMAELISH
+[ ! -e /a/ENUMAELISH ] || fail 'aspect 0 sees a file from aspect 1'
+[ ! -e /b/tablet.tex ] || fail 'aspect 1 sees a file from aspect 0'
+$bb umount /a
+$bb umount /b
+close_aspect "$first" "$server0"
+close_aspect "$second" "$server1"
+
+echo 'rubberhose: checking authenticated I/O after backing data is damaged'
+# Preserve the 32-byte extent identifier and overwrite the first data
+# record onward, regardless of where an aspect received its blocks.
+id_bytes=32
+block_bytes=4096
+$bb dd if=/dev/zero of=/extent bs=$id_bytes count=$((block_bytes / id_bytes - 1)) seek=1 conv=notrunc
+$bb dd if=/dev/zero of=/extent bs=$block_bytes count=$((extent_mib * 1024 * 1024 / block_bytes - 1)) seek=1 conv=notrunc
+open_aspect 0 "$first" "$first_mib"
+server0=$server
+if $bb dd if="$first" of=/dev/null bs=4096 count=1; then
+    fail 'damaged ciphertext was readable'
+fi
+close_aspect "$first" "$server0"
+
+echo 'rubberhose: PASS'
