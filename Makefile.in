@@ -86,7 +86,7 @@ target_os = @target_os@
 
 SUBDIRS = mk libproff confused libmclient hose hosed $(mkernel) regress ideas doc
 
-EXTRA_DIST =  	unamep unamep.make ACKNOWLEDGEMENTS AUTHORS ENUMAELISH FAQ 	FEATURES MYTHOLOGY PATENTS ChangeLog SECURITY
+EXTRA_DIST =  	ACKNOWLEDGEMENTS AUTHORS ENUMAELISH FAQ 	FEATURES MYTHOLOGY PATENTS ChangeLog SECURITY
 
 
 SUFFIXES = .c .ext

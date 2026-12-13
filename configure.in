@@ -90,7 +90,7 @@ dnl sub-directory recursion?
 
 case $target_os in
   *netbsd*) mtarget=netbsd
-	    target_arch=`sh unamep`;;
+	    target_arch=$(/usr/bin/make -f /dev/null -V MACHINE_ARCH);;
   *freebsd*) mtarget=freebsd;;
   *linux*) mtarget=linux;;
 esac

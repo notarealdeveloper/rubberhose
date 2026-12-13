@@ -91,5 +91,6 @@ DOCS AND GIT
       indentation in the old manuals. Spell check the new ones.
 - [ ] Preserve original authorship and copyright notices. Use Git for
       revisions and provenance. Keep the CVS tags as archival evidence.
+- [x] Ask NetBSD make for MACHINE_ARCH directly. Retire the unamep wrappers.
 - [ ] Keep the build legible from make. Try cook or BSD make in the
       archive on a rainy day. AUTOMAKE MUST DIE.
