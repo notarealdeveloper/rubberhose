@@ -6,11 +6,13 @@ CFLAGS ?= -O2 -g
 INSTALL ?= install
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
+MANDIR ?= $(PREFIX)/share/man
+BASH_COMPLETION_DIR ?= $(PREFIX)/share/bash-completion/completions
 BABYLON_URL ?= https://github.com/old-world-books/babylon.git
 BABYLON_REV ?= cc0ce3ab1b00e5c81b8551d0a2a5e600758a33d5
 
 .PHONY: all babylon clean install module shell test
-all: .build/hose
+all: .build/hose .build/rubberhose
 
 .build/hose: modern/hose.c modern/extent.c modern/extent.h Makefile
 	@$(PKG_CONFIG) --print-errors --exists 'libcrypto >= 3'
@@ -19,8 +21,14 @@ all: .build/hose
 	    $$($(PKG_CONFIG) --cflags libcrypto) $(LDFLAGS) -o $@ \
 	    modern/hose.c modern/extent.c $$($(PKG_CONFIG) --libs libcrypto) $(LDLIBS)
 
-install: .build/hose
-	$(INSTALL) -Dm755 $< "$(DESTDIR)$(BINDIR)/hose"
+.build/rubberhose: modern/rubberhose
+	$(INSTALL) -Dm755 $< $@
+
+install: all
+	$(INSTALL) -Dm755 .build/hose "$(DESTDIR)$(BINDIR)/hose"
+	$(INSTALL) -Dm755 .build/rubberhose "$(DESTDIR)$(BINDIR)/rubberhose"
+	$(INSTALL) -Dm644 modern/rubberhose.8 "$(DESTDIR)$(MANDIR)/man8/rubberhose.8"
+	$(INSTALL) -Dm644 modern/rubberhose.bash "$(DESTDIR)$(BASH_COMPLETION_DIR)/rubberhose"
 
 babylon:
 	@if [ -d babylon/.git ]; then exit 0; fi; \

@@ -1,0 +1,410 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() {
+    printf 'rubberhose: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    local bold= reset=
+    if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]]; then
+        bold=$'\e[1;36m'
+        reset=$'\e[0m'
+    fi
+    printf '%sUsage%s\n' "$bold" "$reset"
+    cat <<'USAGE'
+  rubberhose create [--force] [--stdin|--gui] [--import FILE]
+                   [--aspect-size MIB]... TARGET [SIZE]
+  rubberhose open [--stdin|--gui] [--no-mount] TARGET
+  rubberhose close TARGET
+  rubberhose status [TARGET]
+
+  create   Create a volume with two separately encrypted ext4 views by default.
+           A new file defaults to 1 GiB. SIZE is in GiB, or add M for MiB.
+           An existing file or block device uses its full capacity.
+           --force authorizes overwriting it.
+           Repeat --aspect-size for each view to set its size in MiB.
+           --import FILE copies a file into the first view.
+  open     Enter any view's passphrase and print its mount path.
+           --no-mount prints the decrypted block device instead.
+  close    Unmount and detach the view for this target.
+  status   Show a target's mapping, or the system policy without a target.
+
+  --stdin  Read one passphrase per view for create, or one for open.
+  --gui    Ask for passphrases in a desktop password dialog.
+           By default, prompts use the terminal or a system password agent.
+
+  rubberhose create tablets.rh 64M
+  volume=$(rubberhose open tablets.rh)
+  rubberhose close tablets.rh
+USAGE
+}
+
+root() {
+    local tool
+    tool=$(command -v -- "$1") || fail "required command '$1' is unavailable"
+    shift
+    if (( EUID == 0 )); then
+        "$tool" "$@" 9<&-
+    elif [[ ! -t 0 && ! -t 2 && -n ${SUDO_ASKPASS:-} ]]; then
+        sudo -A -- "$tool" "$@" 9<&-
+    else
+        sudo -- "$tool" "$@" 9<&-
+    fi
+}
+
+read_password() {
+    local secret
+    if (( from_stdin )); then
+        IFS= read -r secret || [[ -n $secret ]] || fail 'expected a passphrase on stdin'
+    elif (( gui )) && [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] &&
+        command -v zenity >/dev/null; then
+        secret=$(zenity --password --title="$1") || fail 'password dialog canceled or unavailable'
+    else
+        local -a options=(--echo=no --icon=drive-harddisk)
+        if (( gui )); then
+            options+=(--no-tty)
+        fi
+        secret=$(systemd-ask-password "${options[@]}" -- "$1") ||
+            fail 'password prompt canceled or unavailable'
+    fi
+    [[ -n $secret && $secret != *$'\n'* ]] || fail 'enter a nonempty, single-line passphrase'
+    printf '%s\n' "$secret"
+}
+
+read_identity() {
+    if [[ -b $target ]]; then
+        identity=block-$(stat -Lc '%t-%T' -- "$target")
+    elif [[ -f $target ]]; then
+        identity=file-$(stat -Lc '%d-%i' -- "$target")
+    else
+        fail 'choose a regular file or an unmounted block device'
+    fi
+    state=$runtime/$identity
+}
+
+device_token() {
+    local device=$1 pid stat_line
+    [[ $device =~ ^/dev/nbd[0-9]+$ ]] || return 1
+    IFS= read -r pid 2>/dev/null < "/sys/class/block/${device##*/}/pid" || return 1
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    IFS= read -r stat_line 2>/dev/null < "/proc/$pid/stat" || return 1
+    # The comm field can contain spaces or parens. Field 22 is start time.
+    local -a process_fields
+    read -ra process_fields <<< "${stat_line##*) }"
+    [[ ${process_fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+    printf '%s:%s\n' "$pid" "${process_fields[19]}"
+}
+
+load_session() {
+    local data
+    if [[ ! -e $state ]]; then
+        return 1
+    fi
+    data=$(root cat "$state") || fail 'unable to read the active mapping record'
+    mapfile -t session <<< "$data"
+    if (( ${#session[@]} < 3 || ${#session[@]} > 4 )) ||
+        [[ ! ${session[0]} =~ ^[0-9]+$ || ! ${session[2]} =~ ^[0-9]+:[0-9]+$ ]]; then
+        fail 'invalid active mapping record'
+    fi
+    if [[ $(device_token "${session[1]}" || :) != "${session[2]}" ]]; then
+        root unlink "$state" || fail 'unable to clear a stale mapping record'
+        return 1
+    fi
+    if (( ${session[0]} != uid && EUID != 0 )); then
+        fail 'this volume is open by another user'
+    fi
+    return 0
+}
+
+disallow_busy_backing() {
+    local entries type ro mounted
+    if [[ -b $target ]]; then
+        entries=$(lsblk -nr -o TYPE,RO,MOUNTPOINTS -- "$target") ||
+            fail "unable to inspect $target"
+        [[ -n $entries && $entries != *$'\n'* ]] ||
+            fail 'choose an unmounted partition or a block device without active children'
+        read -r type ro mounted <<< "$entries"
+        [[ $ro == 0 && -z $mounted ]] || fail "$target is mounted, in use, or read-only"
+    else
+        entries=$(root losetup --associated "$target") || fail "unable to inspect $target"
+        [[ -z $entries ]] || fail "$target is assigned to a loop device"
+    fi
+}
+
+verify_media_parent() {
+    local directory=$1 owner mode
+    if [[ ! -e $directory ]]; then
+        root mkdir -m "$2" -- "$directory"
+    fi
+    [[ -d $directory && ! -L $directory ]] || fail "$directory must be a real directory"
+    read -r owner mode <<< "$(stat -c '%u %a' -- "$directory")"
+    (( owner == 0 && (8#$mode & 8#22) == 0 )) ||
+        fail "$directory must be root-controlled; use --no-mount to attach the device only"
+}
+
+end_session() {
+    local device=${session[1]} mounted=${session[3]:-}
+    if [[ -n $mounted ]] && findmnt -n -S "$device" -M "$mounted" >/dev/null; then
+        root umount -- "$mounted" || fail "could not unmount $mounted"
+    fi
+    if findmnt -n -S "$device" >/dev/null; then
+        fail "$device still has a mounted filesystem"
+    fi
+    root "$hose" --container-close "$device" || fail "could not detach $device"
+    root unlink "$state"
+    if [[ -n $mounted ]]; then
+        root rmdir -- "$mounted" 2>/dev/null || :
+    fi
+}
+
+rollback() {
+    local result=$?
+    trap - EXIT
+    set +e
+    if [[ -n $pending_mount ]] &&
+        findmnt -n -S "$live_device" -M "$pending_mount" >/dev/null; then
+        root umount -- "$pending_mount" || exit "$result"
+    fi
+    if [[ -n $live_device ]]; then
+        root "$hose" --container-close "$live_device" || exit "$result"
+    fi
+    if [[ -n $pending_mount ]]; then
+        root rmdir -- "$pending_mount" 2>/dev/null
+    fi
+    if [[ -n $draft ]]; then
+        root unlink "$draft" 2>/dev/null
+    fi
+    if (( result )) && [[ -n $new_inode && ! -L $target ]] &&
+        [[ $(stat -c '%d:%i' -- "$target" 2>/dev/null) == "$new_inode" ]]; then
+        unlink -- "$target"
+    fi
+    exit "$result"
+}
+
+if (( $# == 0 )); then
+    usage >&2
+    exit 2
+fi
+case $1 in
+    --help|-h|help) usage; exit ;;
+    create|open|close|status) action=$1; shift ;;
+    *) fail "unknown command '$1' (see rubberhose --help)" ;;
+esac
+
+from_stdin=0 gui=0 force=0 no_mount=0
+import_file=
+aspect_sizes=()
+while (( $# )); do
+    case $1 in
+        --help|-h) usage; exit ;;
+        --force) [[ $action == create ]] || fail '--force is for create'; force=1 ;;
+        --stdin)
+            [[ $action == create || $action == open ]] || fail '--stdin is for create and open'
+            from_stdin=1
+            ;;
+        --gui)
+            [[ $action == create || $action == open ]] || fail '--gui is for create and open'
+            gui=1
+            ;;
+        --no-mount) [[ $action == open ]] || fail '--no-mount is for open'; no_mount=1 ;;
+        --import)
+            [[ $action == create ]] || fail '--import is for create'
+            [[ -n ${2:-} ]] || fail '--import needs a file'
+            IFS= read -r -d '' import_file < <(realpath -ez -- "$2") ||
+                fail "unable to resolve $2"
+            shift
+            ;;
+        --aspect-size)
+            [[ $action == create ]] || fail '--aspect-size is for create'
+            [[ ${2:-} =~ ^[1-9][0-9]{0,8}$ ]] && (( $2 >= 8 )) ||
+                fail '--aspect-size needs a size of at least 8 MiB'
+            aspect_sizes+=("$2")
+            shift
+            ;;
+        --) shift; break ;;
+        -*) fail "unknown option '$1'" ;;
+        *) break ;;
+    esac
+    shift
+done
+
+(( !(from_stdin && gui) )) || fail 'choose either --stdin or --gui'
+hose=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")/hose
+[[ -x $hose ]] || fail 'hose must be installed with rubberhose'
+if [[ $action == status && $# == 0 ]]; then
+    exec "$hose" --container-status
+fi
+
+(( $# >= 1 )) || fail "give a target to $action"
+if [[ $action == create ]]; then
+    (( $# <= 2 )) || fail 'create takes TARGET and an optional SIZE'
+else
+    (( $# == 1 )) || fail "$action takes one TARGET"
+fi
+IFS= read -r -d '' target < <(realpath -mz -- "$1") || fail "unable to resolve $1"
+[[ $target != *$'\n'* ]] || fail 'target names must be a single line'
+if [[ -L $1 && ! -e $1 ]]; then
+    fail 'the target symlink is dangling'
+fi
+if [[ -n $import_file ]]; then
+    [[ -f $import_file && -r $import_file ]] || fail 'choose a readable regular file to import'
+    [[ ! $import_file -ef $target && $import_file != "$target" ]] ||
+        fail 'the input file and the encrypted target must be different'
+fi
+
+runtime=/run/rubberhose
+umask 077
+if (( EUID == 0 )); then
+    uid=${SUDO_UID:-0}
+else
+    uid=$(id -u)
+fi
+user=$(id -un -- "$uid")
+gid=$(id -g -- "$uid")
+[[ -n $user && $user != . && $user != .. && $user != */* && $user != *$'\n'* ]] ||
+    fail 'the login name is invalid'
+if (( EUID != uid && EUID == 0 )) && [[ -n $import_file ]]; then
+    root runuser -u "$user" -- test -r "$import_file" ||
+        fail "$user cannot read the file to import"
+fi
+
+if [[ $action != create || -e $target ]]; then
+    [[ -f $target || -b $target ]] || fail 'choose a regular file or an unmounted block device'
+fi
+
+root install -d -m 0755 -- "$runtime" ||
+    fail 'administrator access is required to attach a block device'
+exec 9<"$runtime"
+flock -x 9
+live_device= pending_mount= draft= new_inode=
+trap rollback EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+export LC_ALL=C
+# Passphrases stay in the shell and anonymous pipes.
+set +x
+
+case $action in
+    create)
+        size_mib=0
+        if [[ -e $target ]]; then
+            (( force )) || fail "$target already exists; --force overwrites all data on it"
+            (( $# == 1 )) || fail 'an existing target uses its own capacity; omit SIZE'
+            read_identity
+            if load_session; then
+                fail "close $target before overwriting it"
+            fi
+            disallow_busy_backing
+        else
+            size=${2:-1}
+            [[ $size =~ ^([1-9][0-9]{0,5})(M|MiB)?$ ]] ||
+                fail 'SIZE must be a positive whole GiB or a value such as 64M'
+            size_mib=${BASH_REMATCH[1]}
+            if [[ -z ${BASH_REMATCH[2]} ]]; then
+                size_mib=$((size_mib * 1024))
+            fi
+        fi
+
+        count=${#aspect_sizes[@]}
+        (( count == 0 || (count >= 2 && count <= 8) )) ||
+            fail 'give an --aspect-size for each of two to eight views'
+        if (( count == 0 )); then
+            count=2
+        fi
+        passwords=()
+        for (( index=0; index<count; index++ )); do
+            pass=$(read_password "New passphrase for view $((index + 1)) of ${target##*/}")
+            if (( ! from_stdin )); then
+                confirmation=$(read_password "Confirm passphrase for view $((index + 1)) of ${target##*/}")
+                [[ $pass == "$confirmation" ]] || fail 'passphrases do not match'
+                unset confirmation
+            fi
+            for existing in "${passwords[@]}"; do
+                [[ $pass != "$existing" ]] || fail 'each view needs a different passphrase'
+            done
+            passwords+=("$pass")
+        done
+        unset pass existing
+
+        if [[ -b $target ]]; then
+            printf '%s\n' "${passwords[@]}" |
+                root "$hose" --container-init "$target" "$size_mib" "${aspect_sizes[@]}"
+        else
+            printf '%s\n' "${passwords[@]}" |
+                "$hose" --container-init "$target" "$size_mib" "${aspect_sizes[@]}" 9<&-
+            if (( size_mib )); then
+                new_inode=$(stat -c '%d:%i' -- "$target")
+            fi
+        fi
+        for (( index=0; index<count; index++ )); do
+            live_device=$(printf '%s\n' "${passwords[index]}" |
+                root "$hose" --container-open "$target" auto "$index")
+            root "$hose" --container-format "$live_device" "$uid" "$gid" >&2
+            if (( index == 0 )) && [[ -n $import_file ]]; then
+                pending_mount=$(root mktemp -d "$runtime/.import.XXXXXX")
+                root mount -o nodev,nosuid -- "$live_device" "$pending_mount"
+                if (( EUID == uid )); then
+                    cp -- "$import_file" "$pending_mount/"
+                else
+                    root runuser -u "$user" -- "$(command -v cp)" -- "$import_file" "$pending_mount/"
+                fi
+                root umount -- "$pending_mount"
+                root rmdir -- "$pending_mount"
+                pending_mount=
+            fi
+            root "$hose" --container-close "$live_device"
+            live_device=
+        done
+        unset passwords
+        printf 'Created %s with %s views.\n' "$target" "$count"
+        ;;
+    open)
+        read_identity
+        pass=$(read_password "Passphrase for ${target##*/}")
+        if load_session; then
+            end_session
+        fi
+        live_device=$(printf '%s\n' "$pass" | root "$hose" --container-open "$target" auto)
+        unset pass
+        token=$(device_token "$live_device") || fail "$live_device detached before it could be mounted"
+        if (( ! no_mount )); then
+            uuid=$(root blkid -p -s UUID -o value -- "$live_device") ||
+                fail "no filesystem was found on $live_device"
+            [[ $uuid =~ ^[a-fA-F0-9-]+$ ]] || fail "unexpected filesystem UUID on $live_device"
+            verify_media_parent /run/media 0755
+            verify_media_parent "/run/media/$user" 0755
+            mountpoint=/run/media/$user/$uuid
+            root mkdir -m 0700 -- "$mountpoint" || fail "mount point $mountpoint already exists"
+            pending_mount=$mountpoint
+            root mount -o nodev,nosuid -- "$live_device" "$pending_mount"
+        fi
+        draft=$(root mktemp "$runtime/.entry.XXXXXX")
+        printf '%s\n' "$uid" "$live_device" "$token" "$pending_mount" |
+            root tee "$draft" >/dev/null
+        root mv -T -- "$draft" "$state"
+        draft=
+        result=${pending_mount:-$live_device}
+        pending_mount= live_device=
+        printf '%s\n' "$result"
+        ;;
+    close)
+        read_identity
+        load_session || fail "$target is not open"
+        end_session
+        ;;
+    status)
+        read_identity
+        if load_session; then
+            root "$hose" status "${session[1]}"
+            if [[ -n ${session[3]:-} ]] &&
+                findmnt -n -S "${session[1]}" -M "${session[3]}" >/dev/null; then
+                printf 'mountpoint %s\n' "${session[3]}"
+            fi
+        else
+            printf 'state detached\n'
+        fi
+        ;;
+esac

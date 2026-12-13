@@ -32,11 +32,13 @@ Happy Rubberhos'in!
 
 ## `_start:`
 
-Bring a C compiler, `pkg-config`, and OpenSSL 3 headers.
+Bring a C compiler, `pkg-config`, and OpenSSL 3 headers. The
+`rubberhose` command uses Bash, util-linux, e2fsprogs, systemd password
+tools, and Linux NBD.
 
 ```sh
 make
-sudo make install             # /usr/local/bin/hose
+sudo make install
 make module                   # uses the running kernel's build tree or KDIR
 sudo modprobe nbd
 sudo insmod .build/module/rubberhose.ko
@@ -44,7 +46,49 @@ sudo insmod .build/module/rubberhose.ko
 
 Set `PREFIX` to install elsewhere, or `DESTDIR` to stage. `make clean` clears
 `.build`. `make babylon` fetches the tablets. `make test` runs the QEMU
-tests. `make shell` drops you at a guest prompt with `hose` ready.
+tests. `make shell` opens a disposable guest.
+
+### One file, two passphrases
+
+Create a 64 MiB container. Choose and confirm two distinct passphrases when
+prompted. Each passphrase opens its own ext4 filesystem in the same file.
+`rubberhose open` prints the mount point. Enter the first passphrase to
+write Tablet I and the second to write Tablet II.
+
+```sh
+cd "$(mktemp -d)"
+rubberhose create tablets.rh 64M
+dir=$(rubberhose open tablets.rh) && printf '%s\n' 'Tablet I' > "$dir/tablet.txt"
+rubberhose close tablets.rh
+dir=$(rubberhose open tablets.rh) && printf '%s\n' 'Tablet II' > "$dir/tablet.txt"
+rubberhose close tablets.rh
+dir=$(rubberhose open tablets.rh) && cat "$dir/tablet.txt"  # first, prints Tablet I
+rubberhose close tablets.rh
+dir=$(rubberhose open tablets.rh) && cat "$dir/tablet.txt"  # second, prints Tablet II
+rubberhose close tablets.rh
+```
+
+Without a size argument, a new file is 1 GiB. Use
+`rubberhose open --gui tablets.rh` for a graphical password prompt.
+Use `rubberhose create --import notes.txt notes.rh 64M` to copy an existing
+document into the first view at creation.
+
+Use `rubberhose create --force FILE` to format a preallocated file at its
+current size. The same form works on an unmounted partition. It erases
+the selected partition, so choose a disposable one.
+
+```sh
+lsblk -o PATH,TYPE,SIZE,MOUNTPOINTS
+read -r -p 'Disposable partition: ' partition
+rubberhose create --force "$partition"
+rubberhose open "$partition"
+rubberhose close "$partition"
+```
+
+Run `man 8 rubberhose` or `rubberhose --help` for options. The encrypted
+keymap lives inside the container and records each aspect's data key and
+block locations. Save the entire container to preserve the maps and data.
+See [FAQ](FAQ) for the layout.
 
 ### Two passphrases and a separate keymap with `hose`
 

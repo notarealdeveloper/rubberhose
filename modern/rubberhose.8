@@ -1,0 +1,171 @@
+.TH RUBBERHOSE 8 "2026-12-12" "Rubberhose"
+.SH NAME
+rubberhose \- create, open, and close encrypted storage with passphrase-selected views
+.SH SYNOPSIS
+.SY rubberhose
+.B create
+.OP \-\-force
+.OP \-\-stdin|\-\-gui
+.OP \-\-import file
+.RI [ "\-\-aspect-size MiB" "]..."
+.I target
+.RI [ size ]
+.YS
+.SY rubberhose
+.B open
+.OP \-\-stdin|\-\-gui
+.OP \-\-no-mount
+.I target
+.YS
+.SY rubberhose
+.B close
+.I target
+.YS
+.SY rubberhose
+.B status
+.RI [ target ]
+.YS
+.SY rubberhose
+.B \-\-help
+.YS
+.SH DESCRIPTION
+A Rubberhose volume is one file or block device containing several
+independently encrypted views called aspects.
+Each passphrase opens a different filesystem.
+The encrypted keymap lives in the same volume and holds each aspect's
+data key and the locations of its blocks.
+.PP
+Rubberhose presents the selected filesystem through a free Linux Network
+Block Device over a local Unix socket.
+The \fBnbd\fR kernel driver supplies the virtual block device.
+.SH COMMANDS
+.TP
+.B create
+Create a new image (default 1 GiB).
+A bare size is in GiB. Use \fBM\fR or \fBMiB\fR for MiB.
+For an existing file or an unmounted block device, use
+.B \-\-force
+to initialize the target at its current size.
+The default splits the available space between two ext4 filesystems.
+Choose a distinct passphrase for each aspect when prompted.
+Initialization writes the entire volume.
+The size limit is about 2 TiB. Memory use for block indexes grows
+with volume size.
+.TP
+.B open
+Enter any one of the volume's passphrases to unlock its aspect.
+Rubberhose mounts the filesystem at
+.I /run/media/USER/UUID
+and prints the path.
+.I UUID
+belongs to the unlocked filesystem.
+Opening another view of the same target closes its active mapping first.
+.TP
+.B close
+Unmount and detach the view associated with the target.
+Close any programs using the mounted filesystem first.
+.TP
+.B status
+With a target, show its active mapping.
+With no target, show Rubberhose's current transport and timeout policy.
+.SH OPTIONS
+.TP
+.B \-\-force
+Permit \fBcreate\fR to overwrite an existing file or block device.
+Omit the size argument when using the existing target's capacity.
+This operation erases the selected target.
+.TP
+.BI \-\-aspect-size " MiB"
+Set the size of an aspect at creation.
+Repeat once per aspect to create two to eight views.
+Each size must be at least 8 MiB and their total must fit in the
+space left after the metadata and per-block encryption overhead.
+.TP
+.B \-\-stdin
+Read one newline-terminated passphrase per aspect for \fBcreate\fR or a
+single passphrase for \fBopen\fR.
+This skips the interactive confirmation prompts.
+Pass passphrases through standard input and keep them out of command
+arguments.
+.TP
+.B \-\-gui
+Request a graphical password prompt with Zenity when available or ask
+through the systemd password agent.
+Use with \fBcreate\fR or \fBopen\fR.
+.TP
+.BI \-\-import " file"
+Copy a readable regular file into the first aspect during \fBcreate\fR.
+Unlock the result with the first passphrase.
+.TP
+.B \-\-no-mount
+Attach the decrypted filesystem and print its \fI/dev/nbdN\fR device.
+Unmount the device if you mount it manually, then close by specifying
+the original target.
+.TP
+.B \-\-
+End option parsing before a target whose name starts with a dash.
+.TP
+.BR \-h ", " \-\-help
+Show command usage.
+.SH PASSWORD PROMPTS
+In a terminal, Rubberhose reads passphrases with echo disabled.
+Without a terminal, a registered systemd password agent can present the
+same prompt.
+The agent collects the passphrase. Rubberhose chooses the aspect.
+Start the unlock with \fBrubberhose open\fR.
+.SH EXAMPLES
+Create a portable container, then write to the first filesystem.
+Close it and enter the second passphrase to write to the second filesystem.
+.EX
+cd "$(mktemp \-d)"
+rubberhose create tablets.rh 64M
+dir=$(rubberhose open tablets.rh) && printf '%s\en' 'Tablet I' > "$dir/tablet.txt"
+rubberhose close tablets.rh
+dir=$(rubberhose open tablets.rh) && printf '%s\en' 'Tablet II' > "$dir/tablet.txt"
+rubberhose close tablets.rh
+.EE
+.PP
+Reopen with either passphrase to read the corresponding text.
+.EX
+dir=$(rubberhose open tablets.rh) && cat "$dir/tablet.txt"
+rubberhose close tablets.rh
+.EE
+.PP
+Initialize a preallocated file at its full size.
+.EX
+dd if=/dev/zero of=image.rh bs=1M count=128 oflag=excl
+rubberhose create \-\-force image.rh
+.EE
+.PP
+Copy a document into the first view of a new container.
+.EX
+rubberhose create \-\-import notes.txt notes.rh 64M
+.EE
+.PP
+To try a block device, select a disposable unmounted partition from
+the listing.
+.EX
+lsblk \-o PATH,TYPE,SIZE,MOUNTPOINTS
+read \-r \-p 'Disposable partition: ' partition
+rubberhose create \-\-force "$partition"
+rubberhose open "$partition"
+rubberhose close "$partition"
+.EE
+.SH BACKUPS
+Close the volume and back up the entire encrypted file or partition.
+Preserve its exact byte size when copying or restoring.
+The mount point contains the selected filesystem. The complete keymap
+and other views are part of the backing volume.
+.SH ENVIRONMENT
+.TP
+.B NO_COLOR
+Set to a nonempty value to suppress color in terminal help.
+.SH COMPATIBILITY
+Use the \fBhose\fR commands for existing volumes with a separate
+extent and keymap.
+The single-target layout is a Rubberhose format.
+.SH SEE ALSO
+.BR lsblk (8),
+.BR mke2fs (8),
+.BR mount (8),
+.BR systemd-ask-password (1)

@@ -16,12 +16,39 @@
 
 What did I just mount?
 
-    An aspect. Both aspects can live in the same extent file. Each has
-    its own passphrase, encrypted map and data key. The original KUE
-    and Marutukku modules sent block requests to hosed. Now nbd.ko sends
-    them to hose through a private Unix socket. rubberhose.ko handles
-    the global controls under /sys/kernel/rubberhose. The usual
-    /sys/block/nbdN tree has the state for each device.
+    An aspect. Each passphrase selects a filesystem within one backing
+    file or partition. The original KUE and Marutukku modules sent block
+    requests to hosed. Now Linux NBD sends requests through a private
+    Unix socket. rubberhose.ko handles the global controls under
+    /sys/kernel/rubberhose.
+
+Why a keymap?
+
+    The passphrase unlocks an aspect's data key, size, and map from its
+    logical blocks to shuffled locations in the backing storage. The
+    map lets independently keyed aspects share space without writing
+    over each other. The separate keymap file was a layout choice.
+    rubberhose create stores the keymap inside the backing file or
+    partition. The hose commands still open their two-file volumes.
+
+Can I use an existing file or partition?
+
+    Yes. rubberhose create FILE [SIZE] makes a new image. Use
+    rubberhose create --force TARGET to initialize an existing image
+    at its current size or to initialize an unmounted partition. This
+    overwrites TARGET. The new container holds two views by default.
+    Give each view a distinct passphrase. Open either by giving its
+    passphrase to the same rubberhose open TARGET command.
+
+    To back up a closed volume, copy the entire backing file or
+    partition byte for byte. Its size determines the layout, so preserve
+    the exact size when copying and restoring. The mounted directory
+    contains just the unlocked filesystem.
+
+    To encrypt a copy of an existing document, use
+    rubberhose create --import DOCUMENT FILE [SIZE] to put it into the
+    first view, or copy it into an already open view and close the
+    volume. Formatting the document itself would erase it.
 
 Can I open a 0.8.3 extent with this?
 
@@ -45,6 +72,12 @@ Where did the names come from?
     an epithet for ZULUMMAR, number 34. GISHNUMUNAB is number 35.
     On each attach, hose reads the selected name's character count as
     the NBD I/O timeout. The spaces in LORD OF THE LANDS count too.
+
+Can cryptsetup open a Rubberhose volume?
+
+    Use rubberhose open for a Rubberhose volume. cryptsetup's LUKS2
+    token plugins provide credentials to a LUKS keyslot. Rubberhose
+    selects a different filesystem by choosing a different block map.
 
 Can I put LUKS on it?
 
@@ -72,15 +105,26 @@ Can I put the guest on a different kernel?
 
 What's on disk?
 
-    The extent starts with a 32-byte ID. Every data record holds a
-    12-byte nonce, a 16-byte tag and 4096 bytes of AES-256-GCM ciphertext.
-    Each record authenticates its logical block number. Unallocated
-    records and the tail are random bytes.
+    The single-target format starts with a 32-byte random ID. Data
+    records follow, then eight equally sized keymap slots and random
+    padding. Each data record holds a 12-byte nonce, a 16-byte tag and
+    4096 bytes of AES-256-GCM ciphertext. It authenticates its logical
+    block number. Unallocated records are random bytes.
 
-    The keymap has eight equal slots. A used slot holds a 16-byte salt,
-    a 12-byte nonce, a 16-byte tag and an encrypted payload. The payload
-    contains the aspect's data key, block count and padded block map.
-    Each slot uses scrypt and AES-256-GCM. Unused slots are random.
+    A used keymap slot holds a 16-byte salt, a 12-byte nonce, a 16-byte
+    tag and an encrypted payload. The payload holds the aspect's
+    32-byte data key, 4-byte block count and a padded array of 4-byte
+    block indexes. It has room for one index per data record. Each slot
+    uses scrypt and AES-256-GCM. Unused slots are random. The layout
+    includes no cleartext aspect count.
+
+    Divide the bytes available after the ID and eight 80-byte fixed
+    slot prefixes by 4156 and round down. This gives the number of data
+    records and accounts for the 4124-byte data record plus eight 4-byte
+    map entries. Slot authentication includes the backing device's exact
+    byte size. The two-file format used by hose keeps the keymap in its
+    own file, with data records and random padding after the ID in the
+    extent.
 
 Should I trust it?
 
