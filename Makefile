@@ -42,10 +42,10 @@ babylon:
 module:
 	scripts/module-build.sh
 
-test: .build/hose module
+test: all module
 	RUBBERHOSE_MODULE=.build/module/rubberhose.ko scripts/test-vm.sh
 
-shell: .build/hose module
+shell: all module
 	RUBBERHOSE_MODULE=.build/module/rubberhose.ko scripts/test-vm.sh shell
 
 clean:

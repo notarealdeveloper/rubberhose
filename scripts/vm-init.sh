@@ -23,6 +23,7 @@ fail() {
 
 $bb mount -t proc proc /proc
 $bb mount -t sysfs sysfs /sys
+$bb ln -s /proc/self/fd /dev/fd
 while IFS= read -r module; do
     $bb insmod "$module"
 done </modules/load
@@ -37,7 +38,7 @@ case " $($bb cat /proc/cmdline) " in
         cd /lab
         echo "Rubberhose laboratory on Linux $($bb uname -r)"
         echo 'This workspace lives in guest RAM. Exit to shut down the VM.'
-        echo 'Read /tablet for the test fixture and /ENUMAELISH for the archive.'
+        echo 'Run rubberhose --help for commands. Read /tablet for the test fixture.'
         if [ -d /sys/kernel/rubberhose ]; then
             echo 'The kernel controls are in /sys/kernel/rubberhose.'
         fi
@@ -216,5 +217,9 @@ if $bb dd if="$first" of=/dev/null bs=4096 count=1; then
     fail 'damaged ciphertext was readable'
 fi
 close_aspect "$first" "$server0"
+
+echo 'rubberhose: testing the one-target command on files and a partition'
+$bb --install -s /bin
+/bin/bash /test-containers
 
 echo 'rubberhose: PASS'

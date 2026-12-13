@@ -27,6 +27,7 @@ if [ -z "${KERNEL_MODULES:-}" ] && [ -d "/run/booted-system/kernel-modules/lib/m
 fi
 
 hose=${HOSE:-.build/hose}
+rubberhose=${RUBBERHOSE:-.build/rubberhose}
 rubberhose_module=${RUBBERHOSE_MODULE:-.build/module/rubberhose.ko}
 busybox=$(command -v "${BUSYBOX:-busybox}") || fail 'Set BUSYBOX to a BusyBox binary.'
 qemu=${QEMU:-qemu-system-x86_64}
@@ -40,12 +41,15 @@ fi
 [ -d "$modules" ] || fail "Cannot find $modules. Set KERNEL_MODULES to the guest kernel's module directory."
 [ -r "$tablet" ] || fail "Cannot read the test fixture $tablet."
 [ -x "$hose" ] || fail "Cannot run $hose. Build hose first."
+[ -x "$rubberhose" ] || fail "Cannot run $rubberhose. Build rubberhose first."
 
 mkdir -p .build
 work=$(mktemp -d .build/vm.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 root=$work/root
-mkdir -p "$root"/{bin,dev,proc,sys,modules,lab,mnt,run,tmp}
+mkdir -p "$root"/{bin,dev,etc,proc,sys,modules,lab,mnt,run,tmp}
+printf 'root:x:0:0:root:/lab:/bin/sh\n' > "$root/etc/passwd"
+printf 'root:x:0:\n' > "$root/etc/group"
 
 # Keep the ELF interpreter and its libraries at their original paths. This
 # also works with a static BusyBox and with binaries linked into /nix/store.
@@ -63,11 +67,19 @@ install_binary() {
 
 install_binary "$busybox" bin/busybox
 install_binary "$hose" bin/hose
-if mkfs=$(command -v "${MKFS_EXT4:-mkfs.ext4}"); then
-    install_binary "$mkfs" bin/mkfs.ext4
-fi
+mkfs=$(command -v "${MKFS_EXT4:-mkfs.ext4}") || fail 'Install mkfs.ext4 to run the tests.'
+install_binary "$mkfs" bin/mkfs.ext4
+for tool in bash blkid blockdev findmnt flock id install losetup lsblk mount mv realpath sfdisk stat umount; do
+    # Skip the NixOS setuid launchers. The guest runs as root.
+    binary=$(type -P -a "$tool" | sed -n '\|^/run/wrappers/|!{p;q;}' || true)
+    [ -n "$binary" ] || fail "Install $tool to run the tests."
+    install_binary "$binary" "bin/$tool"
+done
+sed '1c#!/bin/bash' "$rubberhose" > "$root/bin/rubberhose"
+chmod 755 "$root/bin/rubberhose"
 ln -s busybox "$root/bin/sh"
 install -m 0755 scripts/vm-init.sh "$root/init"
+install -m 0755 scripts/vm-containers.sh "$root/test-containers"
 cp "$tablet" "$root/tablet"
 cp ENUMAELISH "$root/ENUMAELISH"
 printf 'QEMU fixture: %s\n' "$tablet"
@@ -81,7 +93,7 @@ fi
 mkdir -p "$work/kmod/lib/modules" "$work/kmod/usr"
 ln -s ../lib "$work/kmod/usr/lib"
 ln -s "$(realpath "$modules")" "$work/kmod/lib/modules/$release"
-modprobe --show-depends -a -d "$work/kmod" -S "$release" nbd ext4 > "$work/dependencies"
+modprobe --show-depends -a -d "$work/kmod" -S "$release" nbd ext4 loop > "$work/dependencies"
 if cryptsetup=$(command -v "${CRYPTSETUP:-cryptsetup}"); then
     if modprobe --show-depends -a -d "$work/kmod" -S "$release" \
             aes cbc xts algif_skcipher loop dm_crypt > "$work/crypt-dependencies"; then
