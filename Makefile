@@ -3,10 +3,13 @@
 CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2 -g
+INSTALL ?= install
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
 BABYLON_URL ?= https://github.com/old-world-books/babylon.git
 BABYLON_REV ?= cc0ce3ab1b00e5c81b8551d0a2a5e600758a33d5
 
-.PHONY: all babylon clean module shell test
+.PHONY: all babylon clean install module shell test
 all: .build/hose
 
 .build/hose: modern/hose.c modern/extent.c modern/extent.h Makefile
@@ -15,6 +18,9 @@ all: .build/hose
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic -pthread \
 	    $$($(PKG_CONFIG) --cflags libcrypto) $(LDFLAGS) -o $@ \
 	    modern/hose.c modern/extent.c $$($(PKG_CONFIG) --libs libcrypto) $(LDLIBS)
+
+install: .build/hose
+	$(INSTALL) -Dm755 $< "$(DESTDIR)$(BINDIR)/hose"
 
 babylon:
 	@if [ -d babylon/.git ]; then exit 0; fi; \

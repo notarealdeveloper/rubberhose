@@ -20,7 +20,8 @@ CURRENT HOSE
 - [ ] Use longer, readable options. The old list wanted -force over -f
       and called the second hyphen FSF --evil. Mind existing scripts.
 - [ ] Fill in the long help for each command.
-- [ ] Install hose with make install. Make startup and setup simple.
+- [x] Install hose with make install.
+- [ ] Make startup and setup simple.
 
 The backing file already uses fdatasync() on flush.
 
