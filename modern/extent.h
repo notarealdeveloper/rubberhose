@@ -4,7 +4,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { EXTENT_SLOTS = 8, EXTENT_BLOCK_SIZE = 4096 };
+enum {
+	EXTENT_SLOTS = 8,
+	EXTENT_FIND_SLOT = EXTENT_SLOTS,
+	EXTENT_BLOCK_SIZE = 4096,
+};
 
 struct extent {
 	uint64_t size;
@@ -14,6 +18,7 @@ struct extent {
 
 int extent_init(const char *extent_path, const char *keymap_path,
 		uint64_t extent_mib, const uint64_t *aspect_mib, size_t count);
+/* EXTENT_FIND_SLOT requires exactly one slot to authenticate. */
 int extent_open(struct extent *extent, const char *extent_path,
 		const char *keymap_path, unsigned int slot);
 void extent_close(struct extent *extent);

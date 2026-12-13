@@ -419,25 +419,37 @@ int main(int argc, char **argv)
         return report("hose init", extent_init(argv[2], argv[3], size, aspects, count));
     }
     if (argc >= 2 && !strcmp(argv[1], "open")) {
-        int background = argc == 7 && !strcmp(argv[2], "--background");
+        int background = argc >= 3 && !strcmp(argv[2], "--background");
+        int operands = argc - 2 - background;
         char **args = argv + 2 + background;
-        uint64_t slot;
+        unsigned int slot = EXTENT_FIND_SLOT;
         unsigned long timeout;
         struct extent extent;
 
-        if (argc != 6 + background || number(args[2], &slot) < 0 || slot >= EXTENT_SLOTS)
+        if (operands == 4) {
+            uint64_t index;
+            if (number(args[2], &index) < 0 || index >= EXTENT_SLOTS)
+                goto usage;
+            slot = (unsigned int)index;
+        } else if (operands != 3) {
             goto usage;
+        }
+        const char *device = args[operands - 1];
         if (attach_timeout(&timeout) < 0)
             return report("hose read policy", -1);
-        if (extent_open(&extent, args[0], args[1], (unsigned)slot) < 0) {
+        if (extent_open(&extent, args[0], args[1], slot) < 0) {
             if (errno == EBADMSG) {
                 fputs("hose open aspect: passphrase or keymap rejected\n", stderr);
                 return 1;
             }
+            if (errno == ENOTUNIQ) {
+                fputs("hose open aspect: passphrase matches multiple aspects. Give a slot.\n", stderr);
+                return 1;
+            }
             return report("hose open aspect", -1);
         }
-        int fd = nbd_open(args[3], O_RDWR);
-        int result = report(args[3], fd);
+        int fd = nbd_open(device, O_RDWR);
+        int result = report(device, fd);
         if (fd >= 0) {
             result = report("hose attach", background ? attach_background(&extent, fd, timeout)
                                                       : attach(&extent, fd, timeout));
@@ -469,7 +481,7 @@ usage: {
     int help = argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "help"));
     fputs("usage\n"
           "  hose init EXTENT KEYMAP EXTENT_MIB ASPECT_MIB [ASPECT_MIB ...]\n"
-          "  hose open [--background] EXTENT KEYMAP SLOT /dev/nbdN\n"
+          "  hose open [--background] EXTENT KEYMAP [SLOT] /dev/nbdN\n"
           "  hose close /dev/nbdN\n"
           "  hose status [/dev/nbdN]\n"
           "  hose format /dev/nbdN [ext4|luks2]\n", help ? stdout : stderr);

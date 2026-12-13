@@ -126,11 +126,12 @@ static int lock_extent(int fd, off_t first, off_t len)
 
 static int passphrase(char pass[PASS_SIZE], unsigned int slot, int confirm)
 {
-	char prompt[48];
+	char prompt[48] = "Passphrase: ";
 	size_t len = 0;
 
 	if (isatty(STDIN_FILENO)) {
-		snprintf(prompt, sizeof(prompt), "Aspect %u passphrase: ", slot);
+		if (slot != EXTENT_FIND_SLOT)
+			snprintf(prompt, sizeof(prompt), "Aspect %u passphrase: ", slot);
 		if (EVP_read_pw_string(pass, PASS_SIZE, prompt, confirm) != 0 || !*pass)
 			return fail(EINVAL);
 		return 0;
@@ -151,19 +152,6 @@ static int passphrase(char pass[PASS_SIZE], unsigned int slot, int confirm)
 	}
 	pass[len] = '\0';
 	return len ? 0 : fail(EINVAL);
-}
-
-static int wrap_key(unsigned char key[KEY_SIZE], unsigned int slot,
-		    int confirm, const unsigned char salt[SALT_SIZE])
-{
-	char pass[PASS_SIZE];
-	int result = passphrase(pass, slot, confirm);
-
-	if (!result && EVP_PBE_scrypt(pass, strlen(pass), salt, SALT_SIZE,
-				     1U << 17, 8, 1, 256U * MIB, key, KEY_SIZE) != 1)
-		result = fail(EIO);
-	OPENSSL_cleanse(pass, sizeof(pass));
-	return result;
 }
 
 static int aead(EVP_CIPHER_CTX *ctx, const unsigned char key[KEY_SIZE],
@@ -190,7 +178,8 @@ static int aead(EVP_CIPHER_CTX *ctx, const unsigned char key[KEY_SIZE],
 }
 
 static int crypt_slot(EVP_CIPHER_CTX *ctx, struct slot_record *record, size_t len,
-		      unsigned int slot, const unsigned char id[ID_SIZE], int encrypt)
+		      unsigned int slot, const unsigned char id[ID_SIZE], const char *pass,
+		      int encrypt)
 {
 	/* The version and slot number bind the layout to this extent. */
 	unsigned char aad[ID_SIZE + sizeof("Rubberhose 1") + sizeof(uint32_t)];
@@ -200,8 +189,10 @@ static int crypt_slot(EVP_CIPHER_CTX *ctx, struct slot_record *record, size_t le
 	memcpy(aad, id, ID_SIZE);
 	memcpy(aad + ID_SIZE, "Rubberhose 1", sizeof("Rubberhose 1"));
 	encode32(aad + sizeof(aad) - sizeof(uint32_t), slot);
-	result = wrap_key(key, slot, encrypt, record->salt);
-	if (!result)
+	if (EVP_PBE_scrypt(pass, strlen(pass), record->salt, SALT_SIZE,
+			   1U << 17, 8, 1, 256U * MIB, key, KEY_SIZE) != 1)
+		result = fail(EIO);
+	else
 		result = aead(ctx, key, record->nonce, record->tag, aad, sizeof(aad),
 			      record->payload, record->payload, len - sizeof(*record),
 			      encrypt);
@@ -279,7 +270,13 @@ static int write_keymap(int fd, EVP_CIPHER_CTX *cipher,
 			encode32(record->payload + KEY_SIZE, blocks);
 			for (uint32_t n = 0; n < blocks; n++)
 				encode32(map + n * sizeof(uint32_t), physical[first + n]);
-			if (crypt_slot(cipher, record, len, slot, id, 1) < 0)
+			char pass[PASS_SIZE];
+			int wrapped = passphrase(pass, slot, 1);
+
+			if (!wrapped)
+				wrapped = crypt_slot(cipher, record, len, slot, id, pass, 1);
+			OPENSSL_cleanse(pass, sizeof(pass));
+			if (wrapped < 0)
 				goto out;
 			first = limits[slot];
 		} else if (random_bytes(record, len) < 0) {
@@ -428,21 +425,60 @@ static uint32_t extent_records(int fd)
 	return records;
 }
 
+static size_t private_size(uint32_t blocks)
+{
+	return sizeof(struct extent_private) + blocks * sizeof(uint32_t);
+}
+
+static struct extent_private *decode_aspect(const struct slot_record *record,
+					    uint32_t records, uint32_t *blocks)
+{
+	uint32_t count = decode32(record->payload + KEY_SIZE);
+	struct extent_private *priv;
+
+	if (!count || count > records) {
+		errno = EINVAL;
+		return NULL;
+	}
+	priv = OPENSSL_malloc(private_size(count));
+	if (!priv) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	for (uint32_t n = 0; n < count; n++) {
+		priv->map[n] = decode32(record->payload + PAYLOAD_BASE + n * sizeof(uint32_t));
+		if (priv->map[n] >= records) {
+			OPENSSL_clear_free(priv, private_size(count));
+			errno = EINVAL;
+			return NULL;
+		}
+	}
+	memcpy(priv->key, record->payload, KEY_SIZE);
+	*blocks = count;
+	return priv;
+}
+
 int extent_open(struct extent *extent, const char *extent_path,
 		const char *keymap_path, unsigned int slot)
 {
 	unsigned char id[ID_SIZE];
+	char pass[PASS_SIZE];
 	struct stat st;
 	struct slot_record *record = NULL;
 	struct extent_private *priv = NULL;
 	EVP_CIPHER_CTX *cipher = NULL;
-	uint32_t records, blocks;
+	uint32_t records, blocks = 0;
 	int keymap = -1, fd = -1, result = -1, error;
-	size_t len = 0, private_size = 0;
+	unsigned int start = slot, end = slot + 1, matches = 0;
+	size_t len = 0;
 
 	*extent = (struct extent){ .fd = -1 };
-	if (slot >= EXTENT_SLOTS)
+	if (slot > EXTENT_FIND_SLOT)
 		return fail(EINVAL);
+	if (slot == EXTENT_FIND_SLOT) {
+		start = 0;
+		end = EXTENT_SLOTS;
+	}
 	fd = open(extent_path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0 || !(records = extent_records(fd)))
 		goto out;
@@ -460,34 +496,32 @@ int extent_open(struct extent *extent, const char *extent_path,
 		errno = ENOMEM;
 		goto out;
 	}
-	if (transfer(fd, id, sizeof(id), 0, 0) < 0 ||
-	    transfer(keymap, record, len, (off_t)len * slot, 0) < 0 ||
-	    crypt_slot(cipher, record, len, slot, id, 0) < 0)
+	if (transfer(fd, id, sizeof(id), 0, 0) < 0 || passphrase(pass, slot, 0) < 0)
 		goto out;
-	blocks = decode32(record->payload + KEY_SIZE);
-	if (!blocks || blocks > records) {
-		errno = EINVAL;
-		goto out;
-	}
-	private_size = sizeof(*priv) + blocks * sizeof(priv->map[0]);
-	priv = OPENSSL_malloc(private_size);
-	if (!priv) {
-		errno = ENOMEM;
-		goto out;
-	}
-	for (uint32_t n = 0; n < blocks; n++) {
-		priv->map[n] = decode32(record->payload + PAYLOAD_BASE + n * sizeof(uint32_t));
-		if (priv->map[n] >= records) {
-			errno = EINVAL;
+	/* Auto mode examines every slot, including the unused ones. */
+	for (unsigned int candidate = start; candidate < end; candidate++) {
+		if (transfer(keymap, record, len, (off_t)len * candidate, 0) < 0)
+			goto out;
+		if (crypt_slot(cipher, record, len, candidate, id, pass, 0) < 0) {
+			if (errno == EBADMSG)
+				continue;
 			goto out;
 		}
+		if (++matches == 1) {
+			priv = decode_aspect(record, records, &blocks);
+			if (!priv)
+				goto out;
+		}
+	}
+	if (matches != 1) {
+		errno = matches ? ENOTUNIQ : EBADMSG;
+		goto out;
 	}
 	/* The first physical record is unique to this aspect, even if the
 	 * caller used a copy of the keymap to unlock it.
 	 */
 	if (lock_extent(fd, record_offset(priv->map[0]), 1) < 0)
 		goto out;
-	memcpy(priv->key, record->payload, KEY_SIZE);
 	priv->cipher = cipher;
 	extent->private = priv;
 	extent->fd = fd;
@@ -495,12 +529,13 @@ int extent_open(struct extent *extent, const char *extent_path,
 	result = 0;
 out:
 	error = errno;
+	OPENSSL_cleanse(pass, sizeof(pass));
 	if (keymap >= 0)
 		close(keymap);
 	if (result < 0) {
 		if (fd >= 0)
 			close(fd);
-		OPENSSL_clear_free(priv, private_size);
+		OPENSSL_clear_free(priv, private_size(blocks));
 		EVP_CIPHER_CTX_free(cipher);
 	}
 	OPENSSL_clear_free(record, len);
@@ -512,8 +547,7 @@ void extent_close(struct extent *extent)
 {
 	if (extent->private) {
 		EVP_CIPHER_CTX_free(extent->private->cipher);
-		OPENSSL_clear_free(extent->private, sizeof(*extent->private) +
-				   extent->size / EXTENT_BLOCK_SIZE * sizeof(uint32_t));
+		OPENSSL_clear_free(extent->private, private_size(extent->size / EXTENT_BLOCK_SIZE));
 		close(extent->fd);
 	}
 	*extent = (struct extent){ .fd = -1 };

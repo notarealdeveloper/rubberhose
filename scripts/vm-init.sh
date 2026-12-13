@@ -175,8 +175,8 @@ close_aspect "$first" "$server0"
 close_aspect "$second" "$server1"
 
 if [ -x /bin/cryptsetup ] && [ -x /bin/mkfs.ext4 ]; then
-    echo 'rubberhose: formatting LUKS2 in a background NBD session'
-    "$hose" open --background /extent /keymap 1 "$second" </pass1
+    echo 'rubberhose: finding the LUKS2 aspect by passphrase in a background NBD session'
+    "$hose" open --background /extent /keymap "$second" </pass1
     "$hose" status "$second" | $bb grep -Fx 'service rubberhose'
     [ "$($bb blockdev --getsize64 "$second")" -eq "$((second_mib * 1024 * 1024))" ] ||
         fail 'background attach returned before the device was ready'

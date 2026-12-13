@@ -5,7 +5,7 @@ The Linux port uses NBD for I/O and OpenSSL in hose.
 
 CURRENT HOSE
 
-- [ ] Discover an aspect by passphrase, without asking for a slot number.
+- [x] Discover an aspect by passphrase, without asking for a slot number.
 - [ ] Remove incomplete files on interrupted initialization.
 - [x] Verify the first and last aspect blocks are readable.
 - [ ] Exercise offsets and lengths across the 64-bit boundary.
