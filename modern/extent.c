@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +46,20 @@ struct extent_private {
 	unsigned char key[KEY_SIZE];
 	uint32_t map[];
 };
+
+struct new_aspect {
+	uint32_t end;
+	unsigned char salt[SALT_SIZE];
+	unsigned char key[KEY_SIZE];
+	unsigned char wrapping_key[KEY_SIZE];
+};
+
+static volatile sig_atomic_t init_interrupted;
+
+static void interrupt_init(int signal)
+{
+	init_interrupted = signal;
+}
 
 static int fail(int error)
 {
@@ -154,6 +169,27 @@ static int passphrase(char pass[PASS_SIZE], unsigned int slot, int confirm)
 	return len ? 0 : fail(EINVAL);
 }
 
+static int derive_wrapping_key(const char *pass, const unsigned char salt[SALT_SIZE],
+			       unsigned char key[KEY_SIZE])
+{
+	return EVP_PBE_scrypt(pass, strlen(pass), salt, SALT_SIZE,
+			      1U << 17, 8, 1, 256U * MIB, key, KEY_SIZE) == 1 ? 0 : fail(EIO);
+}
+
+static int prepare_aspect(struct new_aspect *aspect, unsigned int slot)
+{
+	char pass[PASS_SIZE];
+	int result;
+
+	if (random_bytes(aspect->salt, SALT_SIZE) < 0 || random_bytes(aspect->key, KEY_SIZE) < 0)
+		return -1;
+	result = passphrase(pass, slot, 1);
+	if (!result)
+		result = derive_wrapping_key(pass, aspect->salt, aspect->wrapping_key);
+	OPENSSL_cleanse(pass, sizeof(pass));
+	return result;
+}
+
 static int aead(EVP_CIPHER_CTX *ctx, const unsigned char key[KEY_SIZE],
 		unsigned char nonce[NONCE_SIZE], unsigned char tag[TAG_SIZE],
 		const void *aad, int aad_len, const void *in, void *out, int len,
@@ -178,24 +214,26 @@ static int aead(EVP_CIPHER_CTX *ctx, const unsigned char key[KEY_SIZE],
 }
 
 static int crypt_slot(EVP_CIPHER_CTX *ctx, struct slot_record *record, size_t len,
-		      unsigned int slot, const unsigned char id[ID_SIZE], const char *pass,
-		      int encrypt)
+		      unsigned int slot, const unsigned char id[ID_SIZE],
+		      const unsigned char key[KEY_SIZE], int encrypt)
 {
 	/* The version and slot number bind the layout to this extent. */
 	unsigned char aad[ID_SIZE + sizeof("Rubberhose 1") + sizeof(uint32_t)];
-	unsigned char key[KEY_SIZE];
-	int result;
-
 	memcpy(aad, id, ID_SIZE);
 	memcpy(aad + ID_SIZE, "Rubberhose 1", sizeof("Rubberhose 1"));
 	encode32(aad + sizeof(aad) - sizeof(uint32_t), slot);
-	if (EVP_PBE_scrypt(pass, strlen(pass), record->salt, SALT_SIZE,
-			   1U << 17, 8, 1, 256U * MIB, key, KEY_SIZE) != 1)
-		result = fail(EIO);
-	else
-		result = aead(ctx, key, record->nonce, record->tag, aad, sizeof(aad),
-			      record->payload, record->payload, len - sizeof(*record),
-			      encrypt);
+	return aead(ctx, key, record->nonce, record->tag, aad, sizeof(aad),
+		    record->payload, record->payload, len - sizeof(*record), encrypt);
+}
+
+static int unlock_slot(EVP_CIPHER_CTX *ctx, struct slot_record *record, size_t len,
+		       unsigned int slot, const unsigned char id[ID_SIZE], const char *pass)
+{
+	unsigned char key[KEY_SIZE];
+	int result = derive_wrapping_key(pass, record->salt, key);
+
+	if (!result)
+		result = crypt_slot(ctx, record, len, slot, id, key, 0);
 	OPENSSL_cleanse(key, sizeof(key));
 	return result;
 }
@@ -245,10 +283,14 @@ static int shuffle(uint32_t *physical, uint32_t records)
 	return 0;
 }
 
+static int init_write(int fd, void *data, size_t len, off_t offset)
+{
+	return init_interrupted ? fail(EINTR) : transfer(fd, data, len, offset, 1);
+}
+
 static int write_keymap(int fd, EVP_CIPHER_CTX *cipher,
 			const unsigned char id[ID_SIZE], const uint32_t *physical,
-			uint32_t records, const uint32_t *limits,
-			unsigned char keys[EXTENT_SLOTS][KEY_SIZE], size_t count)
+			uint32_t records, const struct new_aspect *aspects, size_t count)
 {
 	size_t len = slot_size(records);
 	struct slot_record *record = OPENSSL_malloc(len);
@@ -259,30 +301,23 @@ static int write_keymap(int fd, EVP_CIPHER_CTX *cipher,
 		return fail(ENOMEM);
 	for (unsigned int slot = 0; slot < EXTENT_SLOTS; slot++) {
 		if (slot < count) {
-			uint32_t blocks = limits[slot] - first;
+			const struct new_aspect *aspect = &aspects[slot];
+			uint32_t blocks = aspect->end - first;
 			unsigned char *map = record->payload + PAYLOAD_BASE;
 
 			memset(record, 0, len);
-			if (random_bytes(record->salt, sizeof(record->salt)) < 0 ||
-			    random_bytes(keys[slot], KEY_SIZE) < 0)
-				goto out;
-			memcpy(record->payload, keys[slot], KEY_SIZE);
+			memcpy(record->salt, aspect->salt, SALT_SIZE);
+			memcpy(record->payload, aspect->key, KEY_SIZE);
 			encode32(record->payload + KEY_SIZE, blocks);
 			for (uint32_t n = 0; n < blocks; n++)
 				encode32(map + n * sizeof(uint32_t), physical[first + n]);
-			char pass[PASS_SIZE];
-			int wrapped = passphrase(pass, slot, 1);
-
-			if (!wrapped)
-				wrapped = crypt_slot(cipher, record, len, slot, id, pass, 1);
-			OPENSSL_cleanse(pass, sizeof(pass));
-			if (wrapped < 0)
+			if (crypt_slot(cipher, record, len, slot, id, aspect->wrapping_key, 1) < 0)
 				goto out;
-			first = limits[slot];
+			first = aspect->end;
 		} else if (random_bytes(record, len) < 0) {
 			goto out;
 		}
-		if (transfer(fd, record, len, (off_t)len * slot, 1) < 0)
+		if (init_write(fd, record, len, (off_t)len * slot) < 0)
 			goto out;
 	}
 	result = 0;
@@ -293,11 +328,10 @@ out:
 
 static int write_extent(int fd, EVP_CIPHER_CTX *cipher, uint64_t size,
 			const unsigned char id[ID_SIZE], const uint32_t *physical,
-			uint32_t records, const uint32_t *limits,
-			unsigned char keys[EXTENT_SLOTS][KEY_SIZE], size_t count)
+			uint32_t records, const struct new_aspect *aspects, size_t count)
 {
 	uint32_t *logical = OPENSSL_malloc(records * sizeof(*logical));
-	uint32_t allocated = limits[count - 1];
+	uint32_t allocated = aspects[count - 1].end;
 	unsigned char zeros[EXTENT_BLOCK_SIZE] = { 0 };
 	struct record record;
 	int result = -1;
@@ -306,7 +340,7 @@ static int write_extent(int fd, EVP_CIPHER_CTX *cipher, uint64_t size,
 		return fail(ENOMEM);
 	for (uint32_t n = 0; n < records; n++)
 		logical[physical[n]] = n;
-	if (transfer(fd, (void *)id, ID_SIZE, 0, 1) < 0)
+	if (init_write(fd, (void *)id, ID_SIZE, 0) < 0)
 		goto out;
 	for (uint32_t p = 0; p < records; p++) {
 		uint32_t n = logical[p];
@@ -314,22 +348,22 @@ static int write_extent(int fd, EVP_CIPHER_CTX *cipher, uint64_t size,
 		if (n < allocated) {
 			unsigned int slot = 0;
 
-			while (n >= limits[slot])
+			while (n >= aspects[slot].end)
 				slot++;
 			if (slot)
-				n -= limits[slot - 1];
-			if (crypt_record(cipher, keys[slot], n, &record, zeros, 1) < 0)
+				n -= aspects[slot - 1].end;
+			if (crypt_record(cipher, aspects[slot].key, n, &record, zeros, 1) < 0)
 				goto out;
 		} else if (random_bytes(&record, sizeof(record)) < 0) {
 			goto out;
 		}
-		if (transfer(fd, &record, sizeof(record), record_offset(p), 1) < 0)
+		if (init_write(fd, &record, sizeof(record), record_offset(p)) < 0)
 			goto out;
 	}
 	size_t remainder = size - record_offset(records);
 
 	if (remainder && (random_bytes(&record, remainder) < 0 ||
-			  transfer(fd, &record, remainder, record_offset(records), 1) < 0))
+			  init_write(fd, &record, remainder, record_offset(records)) < 0))
 		goto out;
 	result = 0;
 out:
@@ -346,12 +380,24 @@ static void remove_created_file(int fd, const char *path)
 		unlink(path);
 }
 
+static int require_new_file(const char *path)
+{
+	struct stat st;
+
+	if (lstat(path, &st) == 0)
+		return fail(EEXIST);
+	return errno == ENOENT ? 0 : -1;
+}
+
 int extent_init(const char *extent_path, const char *keymap_path,
 		uint64_t extent_mib, const uint64_t *aspect_mib, size_t count)
 {
-	unsigned char keys[EXTENT_SLOTS][KEY_SIZE];
+	const int signals[] = { SIGHUP, SIGINT, SIGTERM };
+	struct sigaction action = { .sa_handler = interrupt_init };
+	struct sigaction previous[sizeof(signals) / sizeof(*signals)];
+	size_t handlers = 0;
+	struct new_aspect aspects[EXTENT_SLOTS];
 	unsigned char id[ID_SIZE];
-	uint32_t limits[EXTENT_SLOTS];
 	uint32_t total = 0, records;
 	uint32_t *physical = NULL;
 	EVP_CIPHER_CTX *cipher = NULL;
@@ -369,28 +415,40 @@ int extent_init(const char *extent_path, const char *keymap_path,
 		    aspect_mib[slot] > (records - total) / (MIB / EXTENT_BLOCK_SIZE))
 			return fail(EINVAL);
 		total += aspect_mib[slot] * (MIB / EXTENT_BLOCK_SIZE);
-		limits[slot] = total;
+		aspects[slot].end = total;
 	}
 
+	if (require_new_file(extent_path) < 0 || require_new_file(keymap_path) < 0)
+		return -1;
+	/* Finish passphrase prompts before either output exists. */
+	for (size_t slot = 0; slot < count; ++slot)
+		if (prepare_aspect(&aspects[slot], slot) < 0)
+			goto out;
 	cipher = EVP_CIPHER_CTX_new();
 	physical = OPENSSL_malloc(records * sizeof(*physical));
 	if (!physical || !cipher) {
 		errno = ENOMEM;
 		goto out;
 	}
+	if (random_bytes(id, sizeof(id)) < 0 || shuffle(physical, records) < 0)
+		goto out;
+
+	sigemptyset(&action.sa_mask);
+	for (; handlers < sizeof(signals) / sizeof(*signals); ++handlers)
+		if (sigaction(signals[handlers], &action, &previous[handlers]) < 0)
+			goto out;
 	extent_fd = open(extent_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	if (extent_fd < 0 || lock_extent(extent_fd, 0, 0) < 0)
 		goto out;
 	keymap_fd = open(keymap_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-	if (keymap_fd < 0 || random_bytes(id, sizeof(id)) < 0 ||
-	    shuffle(physical, records) < 0 ||
-	    write_keymap(keymap_fd, cipher, id, physical, records, limits, keys, count) < 0 ||
-	    write_extent(extent_fd, cipher, size, id, physical, records, limits, keys, count) < 0 ||
-	    fsync(extent_fd) < 0 || fsync(keymap_fd) < 0)
+	if (keymap_fd < 0 ||
+	    write_keymap(keymap_fd, cipher, id, physical, records, aspects, count) < 0 ||
+	    write_extent(extent_fd, cipher, size, id, physical, records, aspects, count) < 0 ||
+	    fsync(extent_fd) < 0 || fsync(keymap_fd) < 0 || init_interrupted)
 		goto out;
 	result = 0;
 out:
-	error = errno;
+	error = init_interrupted ? EINTR : errno;
 	if (keymap_fd >= 0) {
 		if (result < 0)
 			remove_created_file(keymap_fd, keymap_path);
@@ -401,9 +459,14 @@ out:
 			remove_created_file(extent_fd, extent_path);
 		close(extent_fd);
 	}
-	OPENSSL_cleanse(keys, sizeof(keys));
+	OPENSSL_cleanse(aspects, sizeof(aspects));
 	OPENSSL_clear_free(physical, records * sizeof(*physical));
 	EVP_CIPHER_CTX_free(cipher);
+	while (handlers) {
+		--handlers;
+		sigaction(signals[handlers], &previous[handlers], NULL);
+	}
+	init_interrupted = 0;
 	errno = error;
 	return result;
 }
@@ -502,7 +565,7 @@ int extent_open(struct extent *extent, const char *extent_path,
 	for (unsigned int candidate = start; candidate < end; candidate++) {
 		if (transfer(keymap, record, len, (off_t)len * candidate, 0) < 0)
 			goto out;
-		if (crypt_slot(cipher, record, len, candidate, id, pass, 0) < 0) {
+		if (unlock_slot(cipher, record, len, candidate, id, pass) < 0) {
 			if (errno == EBADMSG)
 				continue;
 			goto out;
