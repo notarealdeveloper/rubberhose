@@ -113,9 +113,24 @@ $bb cat /pass0 /pass1 | "$hose" init /extent /keymap "$extent_mib" "$first_mib" 
 
 "$hose" open /extent /keymap 0 "$first" </wrong && fail 'wrong passphrase opened an aspect'
 
-echo 'rubberhose: writing two independent filesystems'
+echo 'rubberhose: checking the first and last aspect blocks'
+open_aspect 0 "$first" "$first_mib"
+aspect_block_bytes=$($bb blockdev --getss "$first")
+last_block=$((bytes / aspect_block_bytes - 1))
+$bb dd if=/ENUMAELISH of="$first" bs="$aspect_block_bytes" count=1 conv=notrunc status=none
+$bb dd if=/ENUMAELISH of="$first" bs="$aspect_block_bytes" count=1 skip=1 seek="$last_block" conv=notrunc status=none
+close_aspect "$first" "$server"
+
 open_aspect 0 "$first" "$first_mib"
 server0=$server
+$bb dd if=/ENUMAELISH of=/tmp/aspect-ends bs="$aspect_block_bytes" count=2 status=none
+{
+    $bb dd if="$first" bs="$aspect_block_bytes" count=1 status=none
+    $bb dd if="$first" bs="$aspect_block_bytes" count=1 skip="$last_block" status=none
+} >/tmp/aspect-readback
+$bb cmp /tmp/aspect-ends /tmp/aspect-readback || fail 'first or last aspect block changed after reopening'
+
+echo 'rubberhose: writing two independent filesystems'
 if [ -d "$controls" ]; then
     printf '%s\n' "$second_name" >"$controls/name"
 fi

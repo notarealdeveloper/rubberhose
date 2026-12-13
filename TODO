@@ -7,7 +7,7 @@ CURRENT HOSE
 
 - [ ] Discover an aspect by passphrase, without asking for a slot number.
 - [ ] Remove incomplete files on interrupted initialization.
-- [ ] Verify the first and last aspect blocks are readable.
+- [x] Verify the first and last aspect blocks are readable.
 - [ ] Exercise offsets and lengths across the 64-bit boundary.
 - [ ] Test keymap and extent byte order against fixed test vectors.
 - [ ] Thrash concurrent readers and writers.
