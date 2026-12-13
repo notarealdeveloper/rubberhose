@@ -1,144 +1,206 @@
-# Rubberhose
+Copyright Julian Assange, 2001-03-28 13:26:06 proff.
 
-One extent can hold several filesystems. Each passphrase opens an aspect
-with its own encrypted block map. Mount the aspect as an ordinary Linux disk.
+```text
+                        RUBBERHOSE 0.8.3
+                        ----------------
+```
 
-The 0.8.3 archive includes the original manual, architecture sketch,
-mythology, and Enuma Elish. [Manual](README) · [Architecture](doc/ARCHITECTURE) · [Mythology](MYTHOLOGY) · [Enuma Elish](ENUMAELISH)
+This is[¹](#note-1) an alpha snap shot. Intended only for testing and
+development.[\[2\]](#note-2) DO NOT TRUST THIS CODE.[\[3\]](#note-3)
+It wants to run away with your prom date's underpants when you least expect it.[\[4\]](#note-4)
+Please send any questions to <rubberhose@rubberhose.org>[\[5\]](#note-5)
 
-The commit attribution in this revival is fictional. [Original credits](AUTHORS)
+1. <a name="note-1"></a>Was.
+2. <a name="note-2"></a>Now in production. Or like, our machines at least. Same thing.
+3. <a name="note-3"></a>I wouldn't say that, exactly.
+4. <a name="note-4"></a>This is definitely still true. Unless he's a dude. In that case he can keep them.
+5. <a name="note-5"></a><root@thedynamiclinker.com>
 
-## Run it
+For the rest of the old README:
 
-Build with a C compiler, Linux userspace headers, Make, pkg-config and
-the OpenSSL 3 development files. On NixOS, `nix-shell -p pkg-config openssl`
-provides the OpenSSL build inputs.
+> [`jmp _end`](#_end)
+
+For the rest of the new README:
+
+> [`jmp _start`](#_start)
+
+Happy Rubberhos'in!
+
+`.text`
+
+<a name="_start"></a>
+
+## `_start:`
+
+Bring a C compiler, `pkg-config`, and OpenSSL 3 headers.
 
 ```sh
 make
-make module
-.build/hose init maru.extent maru.keymap 64 12 32
+sudo make install             # /usr/local/bin/hose
+make module                   # uses the running kernel's build tree or KDIR
 sudo modprobe nbd
 sudo insmod .build/module/rubberhose.ko
-sudo .build/hose open --background maru.extent maru.keymap 0 /dev/nbd0
-sudo .build/hose status /dev/nbd0
 ```
 
-`init` creates two new files and asks for one passphrase per aspect. Sizes
-are in MiB. Leave room in the extent for the authentication data on each
-block. Choose a free NBD device for each aspect. Slots are numbered from
-zero. `--background` prompts first and returns once the device is ready.
-Plain `open` serves the device in the foreground until it disconnects.
+Set `PREFIX` to install elsewhere, or `DESTDIR` to stage. `make clean` clears
+`.build`. `make babylon` fetches the tablets. `make test` runs the QEMU
+tests. `make shell` drops you at a guest prompt with `hose` ready.
 
-Format the new aspect once, then mount it. `hose format` uses `mkfs.ext4`
-from e2fsprogs on an active Rubberhose device.
+One 64 MiB extent, two aspects of 12 and 32 MiB. Choose a free NBD device.
+Format a new aspect once. The ext4 formatter uses e2fsprogs.
 
 ```sh
-sudo .build/hose format /dev/nbd0
+hose init maru.extent maru.keymap 64 12 32
+sudo hose open --background maru.extent maru.keymap /dev/nbd0
+sudo hose format /dev/nbd0
 sudo mkdir -p /mnt/maru
 sudo mount /dev/nbd0 /mnt/maru
+sudo hose status /dev/nbd0
 sudo umount /mnt/maru
-sudo .build/hose close /dev/nbd0
+sudo hose close /dev/nbd0
 ```
 
-On subsequent opens, go straight to `mount`. With noninteractive stdin,
-`hose` reads one passphrase per line. Keep both `maru.extent` and
-`maru.keymap`.
-
-## Kernel controls
-
-`make module` uses the prepared build tree for the running kernel. Set
-`KDIR` and `KERNEL_RELEASE` when building for a separate guest kernel.
-`nbd.ko` handles the block devices. `rubberhose.ko` supplies the controls.
-
-| File under `/sys/kernel/rubberhose` | Meaning |
-| --- | --- |
-| `names` | The 50 names of Marduk, one per line. |
-| `name` | The current name. Root can write any exact line from `names`. Defaults to `MARDUK`. |
-| `timeout_seconds` | The length of the current name, including spaces. `hose` sets this kernel I/O timeout when it opens an aspect. |
+The passphrase finds the aspect. To name a slot, put its number before the
+device. Use `hose format DEVICE luks2` for LUKS2 and `cryptsetup open` to open it.
+`hose --help` has the commands.
 
 ```sh
-cat /sys/kernel/rubberhose/names
-printf '%s\n' MARUTUKKU | sudo tee /sys/kernel/rubberhose/name
-cat /sys/kernel/rubberhose/timeout_seconds
-.build/hose status
+cd /sys/kernel/rubberhose
+cat names
+echo MARUTUKKU | sudo tee name
+cat timeout_seconds
 ```
 
-Open attachments keep the timeout they started with. Device state lives
-in Linux's usual `/sys/block/nbdN` tree. The names use the archive's
-spellings and Helle's numbering for the duplicate passage. [Enuma Elish](ENUMAELISH#L866) · [Tablet VII, p. 89](https://oa-fund.ub.uni-muenchen.de/id/eprint/1536/1/b-9781350297425.pdf#page=102)
+A new attachment gets as many seconds as the selected name has characters.
 
-## Put LUKS2 inside an aspect
+[Enuma Elish](ENUMAELISH) · [MYTHOLOGY](MYTHOLOGY) · [FAQ](FAQ) · [Review](REVIEW) · [Credits](CREDITS)
 
-A Rubberhose aspect is a Linux block device. This example uses the
-second, 32 MiB aspect created above. LUKS has its own passphrase.
+<a name="_end"></a>
 
-```sh
-sudo .build/hose open --background maru.extent maru.keymap 1 /dev/nbd1
-sudo .build/hose format /dev/nbd1 luks2
-sudo cryptsetup open /dev/nbd1 tablet
-sudo mkfs.ext4 -b 4096 /dev/mapper/tablet
-sudo mkdir -p /mnt/maru
-sudo mount /dev/mapper/tablet /mnt/maru
-sudo umount /mnt/maru
-sudo cryptsetup close tablet
-sudo .build/hose close /dev/nbd1
+## `_end:`
+
+```text
+# $Id: README,v 1.20 2001/03/28 13:26:06 proff Exp $
+# $Smallcopyright:$
+
+                        RUBBERHOSE 0.8.3
+                        ----------------
+
+This is an alpha snap shot. Intended only for testing and
+development. DO NOT TRUST THIS CODE. It wants to run away with your
+prom date's underpants when you least expect it.
+Please send any questions to <rubberhose@rubberhose.org>
+
+Compile under linux. The NetBSD and FreeBSD kernel modules are out of
+sync with the rest of the code. This will be rectified as soon
+as the kernel interface has completely stabilised.
+
+You may want to install OpenSSL.  Rubberhose will detect it on
+configure and add the (usually faster) OpenSSL ciphers to its
+collection)
+
+Configure and compile:
+$ ./configure
+$ make
+
+If you have docbook utilities installed you may like to
+rebuild the Rubberhose documentation:
+
+$ cd doc; make doc
+
+Run the self-test suite. There are several hundred tests. While
+this is an optional step, given stated aims of the code, it's
+probably foolhardy not to.
+$ make check
+
+Become root.
+
+Install binaries etc:
+# make install
+Install the maru and kue devices:
+# hose_makedevs
+
+Install the kue and maru kernel devices into the running kernel:
+# hose_modload
+
+Revert back to the user.
+
+You can try 'hose list commands' for a list of client commands and 'hose
+help [command]' for help on a specific command.
+
+(Optionally) examine cipher speeds:
+$ hose speeds
+
+The default options to the following commands result in a small
+(few Mb) test extent.
+
+Create a new keymap. The keymap is is a list of keys, salts and
+various other meta data used to describe an extent (file or
+partition). It's a little like a pgp private key ring, except
+that it's one to one bonded with a particular extent:
+$ hose newkeymap
+
+Create an extent. An extent is a file container used for block
+storage. You can probably also use a disk partition, although
+this hasn't been tested recently:
+$ hose newextent
+
+Create an aspect. An aspect is a `view' of some or all of blocks in an
+extent. Under some of the remapping schemes, an extent may have multiple
+aspects. Some of the remapping schemes are crypto-deniable. You may
+need to move the mouse about or type on the keyboard to gather entropy
+for key generation. Aspect 0 is created by default.
+$ hose newaspect
+
+You now test speed of the full crypto path with your chosen
+algorithms:
+$ hose speeds -e
+
+Become root again and start up the hosed daemon:
+# hosed
+
+Tell hosed to attach itself to your newly created extent file:
+# hose attachextent
+
+Tell hosed to key aspect 0 (default). This "primes" the aspect.
+# hose keyaspect
+
+Tell hosed to bind aspect 0 (default) to a disk device
+# hose bindaspect
+# For crypto deniability reasons, the maru device assigned is
+# random. In this example, we presume /dev/maru4
+
+Aspect 0 should now appear as one of the /dev/maru* devices. We will
+now create a file-system on it. It's important for efficiency to have
+the file-system block size the same as the crypto block size (defaults
+to 2048 bytes, see newkeymap -b), so we will tell mke2fs to use 2048
+byte blocks.
+# mke2fs -b 2048 /dev/maru4
+
+Now, mount it!
+# mount /dev/maru4 /mnt
+
+Have a look inside:
+# ls -la /mnt
+
+Try copying in /bin/sh:
+# cp /bin/sh /mnt
+
+Unmount and unbind, dekey
+# umount /mnt
+# hose unbindaspect
+# hose dekeyaspect
+# hose detachextent
+
+# hose_modunload
+
+man pages (quite brief at the moment) and other documentation are
+in doc.
+
+Happy Rubberhos'in!
+
+-Julian Assange <proff@iq.org>,
+ Ralf-P. Weinmann <ralph@iq.org>
 ```
 
-LUKS2 uses `cryptsetup` and `dm-crypt` above the aspect. To choose its
-cipher, use `cryptsetup luksFormat --type luks2 --sector-size 4096 --cipher CIPHER DEVICE`.
-Rubberhose's own extent format uses AES-256-GCM. [Cryptsetup manual](https://gitlab.com/cryptsetup/cryptsetup/-/blob/main/man/cryptsetup.8.adoc)
-
-## Test and explore in QEMU
-
-```sh
-make babylon
-make test
-make shell
-```
-
-`make babylon` checks out a pinned edition of the Enuma Elish under
-`babylon/`. The test uses Tablet I from that checkout and the archived
-`ENUMAELISH`. Without the checkout, it uses the archived text for both
-fixtures.
-
-By default, the test boots an image of the running kernel in an x86-64
-QEMU guest with an initramfs. `make shell` boots that guest to a root
-shell with the modules loaded, the tools on `PATH`, and a disposable
-workspace in `/lab`. Type `exit` to power it off.
-It needs Bash, BusyBox with the ext2 tools, QEMU, GNU cpio and coreutils,
-`readelf`, `modprobe`, gzip, and the decompressor for your kernel modules.
-The guest kernel needs NBD and ext4. With e2fsprogs and `cryptsetup`
-installed on the host and `dm-crypt` available in the guest, the tools
-are also available in the VM. Set `KERNEL_IMAGE`, `KERNEL_RELEASE`
-and `KERNEL_MODULES` to use a different matching image and module tree.
-`BUSYBOX` selects a BusyBox binary, and `QEMU_ACCEL=kvm` enables KVM.
-The guest transcript is in `.build/qemu.log`.
-
-## Follow a block
-
-The old Marutukku and KUE drivers relayed I/O to `hosed`. The Linux NBD
-driver now relays it over an unnamed Unix socket to `hose`.
-`extent.c` handles mapping and encryption. [Linux NBD driver](https://github.com/torvalds/linux/blob/master/drivers/block/nbd.c) · [Hose](modern/hose.c) · [Extent](modern/extent.c)
-
-At creation, one shuffle assigns disjoint physical records to every
-aspect. A write uses that aspect's existing map, so another aspect can
-stay locked. The keymap always has eight equal-sized slots. Each used
-slot has its own scrypt salt and AES-256-GCM envelope for the aspect's
-data key, length, and padded map. Unused slots and unallocated extent
-records contain random bytes. The random ID at the start of the extent
-binds it to its keymap.
-
-| File | Layout |
-| --- | --- |
-| Extent | 32-byte ID, then records of 12-byte nonce, 16-byte tag, and 4096-byte ciphertext. The tail is random padding to the requested MiB. |
-| Keymap | Eight slots of 16-byte salt, 12-byte nonce, 16-byte tag, and encrypted payload. Each plaintext payload has a 32-byte data key, a 32-bit block count, and one 32-bit entry per physical record, padded with zeros. Integers are little-endian. |
-
-Each data record authenticates its logical block number. The kernel sends
-flush and forced-unit-access requests through to the extent file.
-
-The revival requires fresh extents in a new format. Aspect
-sizes are fixed at creation. This is experimental storage. A torn write
-can make a block unreadable, previous ciphertext can be replayed, and
-snapshots and host logs can reveal activity. Deniability against forensic
-analysis is unverified.
+[`jmp _start`](#_start)
