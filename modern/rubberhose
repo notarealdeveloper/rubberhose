@@ -35,9 +35,9 @@ usage() {
   --gui    Ask for passphrases in a desktop password dialog.
            By default, prompts use the terminal or a system password agent.
 
-  rubberhose create tablets.rh 64M
-  volume=$(rubberhose open tablets.rh)
-  rubberhose close tablets.rh
+  rubberhose create embassy 64M
+  volume=$(rubberhose open embassy)
+  rubberhose close embassy
 USAGE
 }
 

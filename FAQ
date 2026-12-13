@@ -85,12 +85,12 @@ Can I put LUKS on it?
     example it is attached to /dev/nbd1. LUKS asks for its own passphrase.
 
         sudo hose format /dev/nbd1 luks2
-        sudo cryptsetup open /dev/nbd1 tablet
-        sudo mkfs.ext4 -b 4096 /dev/mapper/tablet
-        sudo mkdir -p /mnt/maru
-        sudo mount /dev/mapper/tablet /mnt/maru
+        sudo cryptsetup open /dev/nbd1 embassy
+        sudo mkfs.ext4 -b 4096 /dev/mapper/embassy
+        sudo mkdir -p /mnt/embassy
+        sudo mount /dev/mapper/embassy /mnt/embassy
 
-    To finish, unmount /mnt/maru, run cryptsetup close tablet as root,
+    To finish, unmount /mnt/embassy, run cryptsetup close embassy as root,
     then close /dev/nbd1 with hose. On later opens, skip the format
     commands. Use cryptsetup luksFormat --type luks2 --sector-size 4096
     --cipher CIPHER DEVICE to pick the LUKS cipher yourself.

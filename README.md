@@ -45,33 +45,34 @@ sudo insmod .build/module/rubberhose.ko
 ```
 
 Set `PREFIX` to install elsewhere, or `DESTDIR` to stage. `make clean` clears
-`.build`. `make babylon` fetches the tablets. `make test` runs the QEMU
-tests. `make shell` opens a disposable guest.
+`.build`. `make babylon` fetches the pinned Enuma Elish edition.
+`make test` runs the QEMU tests. `make shell` opens a disposable guest.
 
 ### One file, two passphrases
 
-Create a 64 MiB container. Choose and confirm two distinct passphrases when
-prompted. Each passphrase opens its own ext4 filesystem in the same file.
-`rubberhose open` prints the mount point. Enter the first passphrase to
-write Tablet I and the second to write Tablet II.
+Create a 64 MiB container named `embassy`. Choose and confirm two distinct
+passphrases when prompted. Each passphrase opens its own ext4 filesystem in
+the same file. `rubberhose open` prints the mount point. Use the first
+passphrase for the first message and the second passphrase for the second.
 
 ```sh
 cd "$(mktemp -d)"
-rubberhose create tablets.rh 64M
-dir=$(rubberhose open tablets.rh) && printf '%s\n' 'Tablet I' > "$dir/tablet.txt"
-rubberhose close tablets.rh
-dir=$(rubberhose open tablets.rh) && printf '%s\n' 'Tablet II' > "$dir/tablet.txt"
-rubberhose close tablets.rh
-dir=$(rubberhose open tablets.rh) && cat "$dir/tablet.txt"  # first, prints Tablet I
-rubberhose close tablets.rh
-dir=$(rubberhose open tablets.rh) && cat "$dir/tablet.txt"  # second, prints Tablet II
-rubberhose close tablets.rh
+rubberhose create embassy 64M
+dir=$(rubberhose open embassy) && printf '%s\n' 'First message' > "$dir/message"
+rubberhose close embassy
+dir=$(rubberhose open embassy) && printf '%s\n' 'Second message' > "$dir/message"
+rubberhose close embassy
+dir=$(rubberhose open embassy) && cat "$dir/message"  # first, prints First message
+rubberhose close embassy
+dir=$(rubberhose open embassy) && cat "$dir/message"  # second, prints Second message
+rubberhose close embassy
 ```
 
 Without a size argument, a new file is 1 GiB. Use
-`rubberhose open --gui tablets.rh` for a graphical password prompt.
-Use `rubberhose create --import notes.txt notes.rh 64M` to copy an existing
-document into the first view at creation.
+`rubberhose open --gui embassy` for a graphical password prompt.
+In a fresh directory containing `notes.txt`, use
+`rubberhose create --import notes.txt embassy 64M` to copy the document
+into the first view at creation.
 
 Use `rubberhose create --force FILE` to format a preallocated file at its
 current size. The same form works on an unmounted partition. It erases
@@ -100,22 +101,22 @@ alone selects which text you get back.
 ```sh
 cd "$(mktemp -d)"
 dev=/dev/nbd0
-hose init maru.extent maru.keymap 64 12 32
+hose init embassy embassy.keymap 64 12 32
 
-sudo hose open --background maru.extent maru.keymap "$dev"  # first passphrase
-printf 'Tablet I\n' | sudo dd of="$dev" bs=4096 conv=sync,notrunc status=none
+sudo hose open --background embassy embassy.keymap "$dev"  # first passphrase
+printf 'First message\n' | sudo dd of="$dev" bs=4096 conv=sync,notrunc status=none
 sudo hose close "$dev"
 
-sudo hose open --background maru.extent maru.keymap "$dev"  # second passphrase
-printf 'Tablet II\n' | sudo dd of="$dev" bs=4096 conv=sync,notrunc status=none
+sudo hose open --background embassy embassy.keymap "$dev"  # second passphrase
+printf 'Second message\n' | sudo dd of="$dev" bs=4096 conv=sync,notrunc status=none
 sudo hose close "$dev"
 
-sudo hose open --background maru.extent maru.keymap "$dev"  # first passphrase
-sudo head -n 1 "$dev"  # prints Tablet I
+sudo hose open --background embassy embassy.keymap "$dev"  # first passphrase
+sudo head -n 1 "$dev"  # prints First message
 sudo hose close "$dev"
 
-sudo hose open --background maru.extent maru.keymap "$dev"  # second passphrase
-sudo head -n 1 "$dev"  # prints Tablet II
+sudo hose open --background embassy embassy.keymap "$dev"  # second passphrase
+sudo head -n 1 "$dev"  # prints Second message
 sudo hose close "$dev"
 ```
 
@@ -125,13 +126,14 @@ For file storage, start with a fresh extent. Format each new aspect once.
 The ext4 formatter uses e2fsprogs.
 
 ```sh
-hose init files.extent files.keymap 64 12 32
-sudo hose open --background files.extent files.keymap /dev/nbd0
+cd "$(mktemp -d)"
+hose init embassy embassy.keymap 64 12 32
+sudo hose open --background embassy embassy.keymap /dev/nbd0
 sudo hose format /dev/nbd0
-sudo mkdir -p /mnt/maru
-sudo mount /dev/nbd0 /mnt/maru
+sudo mkdir -p /mnt/embassy
+sudo mount /dev/nbd0 /mnt/embassy
 sudo hose status /dev/nbd0
-sudo umount /mnt/maru
+sudo umount /mnt/embassy
 sudo hose close /dev/nbd0
 ```
 

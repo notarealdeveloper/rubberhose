@@ -8,6 +8,7 @@ for the current commands and `FAQ` for the longer explanations.
 Keep the separate-keymap example in `_start`, `hose --help`, and the
 Root workspace's `etc/man/man7/rubberhose.7` in sync. Keep the installed
 `rubberhose(8)` manual, help, and completion aligned with the public CLI.
+Use the extensionless name `embassy` for example backing files.
 Reopen both a single file and a disposable guest partition with each
 passphrase and check both texts in the guest.
 

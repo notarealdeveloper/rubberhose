@@ -32,14 +32,14 @@ rubberhose_module=${RUBBERHOSE_MODULE:-.build/module/rubberhose.ko}
 busybox=$(command -v "${BUSYBOX:-busybox}") || fail 'Set BUSYBOX to a BusyBox binary.'
 qemu=${QEMU:-qemu-system-x86_64}
 babylon=./babylon/source/enuma-elish/babylon-enuma-elish/tex/01-enuma-elish/01.tex
-tablet=${BABYLON_TEX:-$babylon}
-if [ ! -f "$tablet" ] && [ -z "${BABYLON_TEX:-}" ]; then
-    tablet=./ENUMAELISH
+fixture=${BABYLON_TEX:-$babylon}
+if [ ! -f "$fixture" ] && [ -z "${BABYLON_TEX:-}" ]; then
+    fixture=./ENUMAELISH
 fi
 
 [ -r "$kernel" ] || fail "Cannot read $kernel. Set KERNEL_IMAGE to the guest kernel image."
 [ -d "$modules" ] || fail "Cannot find $modules. Set KERNEL_MODULES to the guest kernel's module directory."
-[ -r "$tablet" ] || fail "Cannot read the test fixture $tablet."
+[ -r "$fixture" ] || fail "Cannot read the test fixture $fixture."
 [ -x "$hose" ] || fail "Cannot run $hose. Build hose first."
 [ -x "$rubberhose" ] || fail "Cannot run $rubberhose. Build rubberhose first."
 
@@ -80,9 +80,9 @@ chmod 755 "$root/bin/rubberhose"
 ln -s busybox "$root/bin/sh"
 install -m 0755 scripts/vm-init.sh "$root/init"
 install -m 0755 scripts/vm-containers.sh "$root/test-containers"
-cp "$tablet" "$root/tablet"
+cp "$fixture" "$root/fixture"
 cp ENUMAELISH "$root/ENUMAELISH"
-printf 'QEMU fixture: %s\n' "$tablet"
+printf 'QEMU fixture: %s\n' "$fixture"
 
 if [ -n "${RUBBERHOSE_MODULE:-}" ] || [ -f "$rubberhose_module" ]; then
     cp "$rubberhose_module" "$root/modules/rubberhose.ko"

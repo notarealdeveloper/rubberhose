@@ -118,28 +118,30 @@ Create a portable container, then write to the first filesystem.
 Close it and enter the second passphrase to write to the second filesystem.
 .EX
 cd "$(mktemp \-d)"
-rubberhose create tablets.rh 64M
-dir=$(rubberhose open tablets.rh) && printf '%s\en' 'Tablet I' > "$dir/tablet.txt"
-rubberhose close tablets.rh
-dir=$(rubberhose open tablets.rh) && printf '%s\en' 'Tablet II' > "$dir/tablet.txt"
-rubberhose close tablets.rh
+rubberhose create embassy 64M
+dir=$(rubberhose open embassy) && printf '%s\en' 'First message' > "$dir/message"
+rubberhose close embassy
+dir=$(rubberhose open embassy) && printf '%s\en' 'Second message' > "$dir/message"
+rubberhose close embassy
 .EE
 .PP
 Reopen with either passphrase to read the corresponding text.
 .EX
-dir=$(rubberhose open tablets.rh) && cat "$dir/tablet.txt"
-rubberhose close tablets.rh
+dir=$(rubberhose open embassy) && cat "$dir/message"
+rubberhose close embassy
 .EE
 .PP
-Initialize a preallocated file at its full size.
+Preallocate a file in a fresh directory and initialize it at its full size.
 .EX
-dd if=/dev/zero of=image.rh bs=1M count=128 oflag=excl
-rubberhose create \-\-force image.rh
+cd "$(mktemp \-d)"
+dd if=/dev/zero of=embassy bs=1M count=128 oflag=excl
+rubberhose create \-\-force embassy
 .EE
 .PP
-Copy a document into the first view of a new container.
+In a fresh directory containing notes.txt, copy the document into the first
+view of a new container.
 .EX
-rubberhose create \-\-import notes.txt notes.rh 64M
+rubberhose create \-\-import notes.txt embassy 64M
 .EE
 .PP
 To try a block device, select a disposable unmounted partition from

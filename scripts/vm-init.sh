@@ -38,7 +38,7 @@ case " $($bb cat /proc/cmdline) " in
         cd /lab
         echo "Rubberhose laboratory on Linux $($bb uname -r)"
         echo 'This workspace lives in guest RAM. Exit to shut down the VM.'
-        echo 'Run rubberhose --help for commands. Read /tablet for the test fixture.'
+        echo 'Run rubberhose --help for commands. The test fixture is at /fixture.'
         if [ -d /sys/kernel/rubberhose ]; then
             echo 'The kernel controls are in /sys/kernel/rubberhose.'
         fi
@@ -48,21 +48,23 @@ case " $($bb cat /proc/cmdline) " in
 esac
 
 hose=/bin/hose
+extent=/embassy
+keymap=/embassy.keymap
 first=/dev/nbd0
 second=/dev/nbd1
 extent_mib=64
 first_mib=12
 second_mib=32
 $bb mkdir /a /b
-printf 'Tablet I\n' >/pass0
-printf 'Tablet II\n' >/pass1
-printf 'Wrong tablet\n' >/wrong
+printf 'First aspect passphrase\n' >/pass0
+printf 'Second aspect passphrase\n' >/pass1
+printf 'Wrong passphrase\n' >/wrong
 
 open_aspect() {
     slot=$1
     device=$2
     bytes=$(( $3 * 1024 * 1024 ))
-    "$hose" open /extent /keymap "$slot" "$device" <"/pass$slot" &
+    "$hose" open "$extent" "$keymap" "$slot" "$device" <"/pass$slot" &
     server=$!
     attempts=0
     until [ "$($bb blockdev --getsize64 "$device" 2>/dev/null || true)" = "$bytes" ]; do
@@ -106,13 +108,13 @@ if [ -f /modules/rubberhose.ko ]; then
     fi
     [ "$($bb cat "$controls/name")" = "$first_name" ] || fail 'rejecting a name changed the selection'
 fi
-"$hose" init /extent /keymap "$extent_mib" "$first_mib" "$second_mib" </pass0 2>/dev/null && fail 'init accepted a missing passphrase'
-if [ -e /extent ] || [ -e /keymap ]; then
+"$hose" init "$extent" "$keymap" "$extent_mib" "$first_mib" "$second_mib" </pass0 2>/dev/null && fail 'init accepted a missing passphrase'
+if [ -e "$extent" ] || [ -e "$keymap" ]; then
     fail 'failed init left an extent or a keymap'
 fi
-$bb cat /pass0 /pass1 | "$hose" init /extent /keymap "$extent_mib" "$first_mib" "$second_mib"
+$bb cat /pass0 /pass1 | "$hose" init "$extent" "$keymap" "$extent_mib" "$first_mib" "$second_mib"
 
-"$hose" open /extent /keymap 0 "$first" </wrong && fail 'wrong passphrase opened an aspect'
+"$hose" open "$extent" "$keymap" 0 "$first" </wrong && fail 'wrong passphrase opened an aspect'
 
 echo 'rubberhose: checking the first and last aspect blocks'
 open_aspect 0 "$first" "$first_mib"
@@ -150,7 +152,7 @@ else
 fi
 $bb mount -t ext4 "$first" /a
 $bb mount -t ext4 "$second" /b
-$bb cp /tablet /a/tablet.tex
+$bb cp /fixture /a/fixture
 $bb cp /ENUMAELISH /b/ENUMAELISH
 $bb umount /b
 close_aspect "$second" "$server1"
@@ -158,18 +160,18 @@ printf 'Where the waters mingled\n' >/a/second-write
 $bb umount /a
 close_aspect "$first" "$server0"
 
-echo 'rubberhose: reopening both aspects and comparing the tablets'
+echo 'rubberhose: reopening both aspects and comparing their files'
 open_aspect 0 "$first" "$first_mib"
 server0=$server
 open_aspect 1 "$second" "$second_mib"
 server1=$server
 $bb mount -t ext4 -o ro "$first" /a
 $bb mount -t ext4 -o ro "$second" /b
-$bb cmp /tablet /a/tablet.tex
+$bb cmp /fixture /a/fixture
 printf 'Where the waters mingled\n' | $bb cmp - /a/second-write
 $bb cmp /ENUMAELISH /b/ENUMAELISH
 [ ! -e /a/ENUMAELISH ] || fail 'aspect 0 sees a file from aspect 1'
-[ ! -e /b/tablet.tex ] || fail 'aspect 1 sees a file from aspect 0'
+[ ! -e /b/fixture ] || fail 'aspect 1 sees a file from aspect 0'
 $bb umount /a
 $bb umount /b
 close_aspect "$first" "$server0"
@@ -177,7 +179,7 @@ close_aspect "$second" "$server1"
 
 if [ -x /bin/cryptsetup ] && [ -x /bin/mkfs.ext4 ]; then
     echo 'rubberhose: finding the LUKS2 aspect by passphrase in a background NBD session'
-    "$hose" open --background /extent /keymap "$second" </pass1
+    "$hose" open --background "$extent" "$keymap" "$second" </pass1
     "$hose" status "$second" | $bb grep -Fx 'service rubberhose'
     [ "$($bb blockdev --getsize64 "$second")" -eq "$((second_mib * 1024 * 1024))" ] ||
         fail 'background attach returned before the device was ready'
@@ -185,18 +187,18 @@ if [ -x /bin/cryptsetup ] && [ -x /bin/mkfs.ext4 ]; then
         check_timeout "$second" "$second_name"
     fi
     $bb dd if=/dev/zero of="$second" bs=4096 count=1
-    printf '%s\n' 'LUKS tablet passphrase' | "$hose" format "$second" luks2
+    printf '%s\n' 'LUKS test passphrase' | "$hose" format "$second" luks2
     cryptsetup isLuks --type luks2 "$second"
-    printf '%s' 'LUKS tablet passphrase' >/luks-pass
+    printf '%s' 'LUKS test passphrase' >/luks-pass
     cryptsetup open --key-file /luks-pass "$second" rubberhose-test
     mkfs.ext4 -q -b 4096 /dev/mapper/rubberhose-test
     $bb mount -t ext4 /dev/mapper/rubberhose-test /b
-    $bb cp /tablet /b/tablet.tex
+    $bb cp /fixture /b/fixture
     $bb umount /b
     cryptsetup close rubberhose-test
     cryptsetup open --key-file /luks-pass "$second" rubberhose-test
     $bb mount -t ext4 -o ro /dev/mapper/rubberhose-test /b
-    $bb cmp /tablet /b/tablet.tex
+    $bb cmp /fixture /b/fixture
     $bb umount /b
     cryptsetup close rubberhose-test
     "$hose" close "$second"
@@ -209,8 +211,8 @@ echo 'rubberhose: checking authenticated I/O after backing data is damaged'
 # record onward, regardless of where an aspect received its blocks.
 id_bytes=32
 block_bytes=4096
-$bb dd if=/dev/zero of=/extent bs=$id_bytes count=$((block_bytes / id_bytes - 1)) seek=1 conv=notrunc
-$bb dd if=/dev/zero of=/extent bs=$block_bytes count=$((extent_mib * 1024 * 1024 / block_bytes - 1)) seek=1 conv=notrunc
+$bb dd if=/dev/zero of="$extent" bs=$id_bytes count=$((block_bytes / id_bytes - 1)) seek=1 conv=notrunc
+$bb dd if=/dev/zero of="$extent" bs=$block_bytes count=$((extent_mib * 1024 * 1024 / block_bytes - 1)) seek=1 conv=notrunc
 open_aspect 0 "$first" "$first_mib"
 server0=$server
 if $bb dd if="$first" of=/dev/null bs=4096 count=1; then

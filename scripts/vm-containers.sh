@@ -6,8 +6,8 @@ fail() {
     exit 1
 }
 
-first='First tablet passphrase'
-second='Second tablet passphrase'
+first='First aspect passphrase'
+second='Second aspect passphrase'
 
 create() {
     printf '%s\n' "$first" "$second" | rubberhose create --stdin "$@"
@@ -27,7 +27,7 @@ check_views() {
     if [[ -n ${2:-} ]]; then
         cmp "$2" "$mountpoint/$2" || fail 'import did not reach the first view'
     fi
-    printf 'Tablet I\n' > "$mountpoint/message"
+    printf 'First message\n' > "$mountpoint/message"
     rubberhose close "$target"
     if findmnt -n --mountpoint "$mountpoint" >/dev/null; then
         fail 'close left the first filesystem mounted'
@@ -36,49 +36,51 @@ check_views() {
     mountpoint=$(open_view "$second" "$target")
     [[ ! -e $mountpoint/message ]] || fail 'second view sees the first view'
     [[ ! -e $mountpoint/${2:-message} ]] || fail 'second view sees the imported file'
-    printf 'Tablet II\n' > "$mountpoint/message"
+    printf 'Second message\n' > "$mountpoint/message"
     rubberhose close "$target"
 
     if open_view 'Wrong passphrase' "$target"; then
         fail 'wrong passphrase opened the volume'
     fi
     mountpoint=$(open_view "$first" "$target")
-    [[ $(cat "$mountpoint/message") == 'Tablet I' ]] || fail 'first view changed'
+    [[ $(cat "$mountpoint/message") == 'First message' ]] || fail 'first view changed'
     rubberhose close "$target"
     mountpoint=$(open_view "$second" "$target")
-    [[ $(cat "$mountpoint/message") == 'Tablet II' ]] || fail 'second view changed'
+    [[ $(cat "$mountpoint/message") == 'Second message' ]] || fail 'second view changed'
     rubberhose close "$target"
 }
 
 cd "$(mktemp -d)"
-if printf '%s\n' "$first" "$first" | rubberhose create --stdin duplicate.rh 48M; then
+if printf '%s\n' "$first" "$first" | rubberhose create --stdin embassy 48M; then
     fail 'accepted duplicate passphrases'
 fi
-[[ ! -e duplicate.rh ]] || fail 'failed creation left a file'
+[[ ! -e embassy ]] || fail 'failed creation left a file'
 
 dd if=/dev/zero of=too-big.txt bs=1M count=13 status=none
-if create --aspect-size 12 --aspect-size 16 --import too-big.txt incomplete.rh 40M; then
+if create --aspect-size 12 --aspect-size 16 --import too-big.txt embassy 40M; then
     fail 'import wrote a file bigger than the first view'
 fi
-[[ -s too-big.txt && ! -e incomplete.rh ]] || fail 'failed import left an incomplete file'
+[[ -s too-big.txt && ! -e embassy ]] || fail 'failed import left an incomplete file'
 rm -- too-big.txt
 
 printf 'For the first view\n' > original.txt
-create --aspect-size 12 --aspect-size 24 --import original.txt 'new tablets.rh' 48M
-[[ -f 'new tablets.rh' && ! -e 'new tablets.rh.keymap' ]] || fail 'unexpected container files'
-check_views 'new tablets.rh' original.txt
-rm -- 'new tablets.rh'
+mkdir 'with spaces'
+target='with spaces/embassy'
+create --aspect-size 12 --aspect-size 24 --import original.txt "$target" 48M
+[[ -f $target && ! -e ${target}.keymap ]] || fail 'unexpected container files'
+check_views "$target" original.txt
+rm -- "$target"
 
-dd if=/dev/zero of=existing.rh bs=1M count=48 status=none
-if create existing.rh; then
+dd if=/dev/zero of=embassy bs=1M count=48 status=none
+if create embassy; then
     fail 'initialized an existing file without --force'
 fi
-create --force existing.rh
-device=$(open_view "$second" --no-mount existing.rh)
+create --force embassy
+device=$(open_view "$second" --no-mount embassy)
 [[ $device == /dev/nbd* ]] || fail 'open --no-mount did not return a block device'
-rubberhose status existing.rh | grep -Fx "device $device"
-rubberhose close existing.rh
-rm -- existing.rh
+rubberhose status embassy | grep -Fx "device $device"
+rubberhose close embassy
+rm -- embassy
 
 dd if=/dev/zero of=disk.img bs=1M count=48 status=none
 printf 'label: gpt\nsize=40MiB\n' | sfdisk disk.img
