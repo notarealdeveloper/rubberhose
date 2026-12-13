@@ -19,7 +19,7 @@ endif
 SUBDIRS = mk libproff confused libmclient hose hosed $(mkernel) regress ideas doc
 
 EXTRA_DIST = \
-	ACKNOWLEDGEMENTS AUTHORS ENUMAELISH FAQ \
+	CREDITS AUTHORS ENUMAELISH FAQ \
 	REVIEW MYTHOLOGY PATENTS ChangeLog SECURITY
 
 SUFFIXES = .c .ext
