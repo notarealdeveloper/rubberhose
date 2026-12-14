@@ -50,3 +50,7 @@ shell: all module
 
 clean:
 	rm -rf .build
+
+
+.PHONY: db
+db: ; @cat -- README.md
